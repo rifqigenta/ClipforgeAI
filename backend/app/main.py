@@ -92,17 +92,32 @@
 
 import logging
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from app.services.runtime_checks import check_media_tools
 from app.services.transcription_service import transcribe_audio
 from app.services.video_service import create_clip, get_video_info
 
-app = FastAPI(title="Clipper AI", version="0.1.0")
 logger = logging.getLogger(__name__)
 CLIPS_DIR = Path("storage/clips")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    try:
+        versions = check_media_tools()
+        logger.info("Media tools available: %s", "; ".join(versions.values()))
+    except RuntimeError as error:
+        logger.warning("Media tools unavailable: %s", error)
+
+    yield
+
+
+app = FastAPI(title="Clipper AI", version="0.1.0", lifespan=lifespan)
 
 
 class PathRequest(BaseModel):

@@ -19,7 +19,15 @@ These routes accept local filesystem paths. There is no upload interface, fronte
 - FFmpeg and FFprobe available on `PATH`.
 - Internet access the first time a Faster Whisper model must be downloaded, unless the model is already cached. Inference then runs locally.
 
-The checked-in `backend/requirements.txt` currently does **not** declare `faster-whisper`, even though the app imports it. The inspected local virtual environment contains `faster-whisper==1.2.1`. A clean install from requirements alone is therefore incomplete until the dependency-fix batch adds the pin. No dependency file was changed in this documentation batch.
+The checked-in `backend/requirements.txt` declares the Python packages used by the backend, including `faster-whisper==1.2.1`. FFmpeg and FFprobe are external executables and are not installed by the Python requirements file. The backend checks both tools at startup and reports their versions. If either is unavailable, the API still starts, but video operations requiring these tools will fail until FFmpeg is installed and available on PATH.
+
+Verify the tools from Windows PowerShell with:
+
+```powershell
+Get-Command ffmpeg, ffprobe -ErrorAction Stop | Select-Object Name, Source
+ffmpeg -version
+ffprobe -version
+```
 
 ## Setup and run
 
@@ -31,13 +39,19 @@ backend\.venv\Scripts\Activate.ps1
 python -m pip install -r backend\requirements.txt
 ```
 
-**Current setup limitation:** those commands do not install Faster Whisper. Until the dependency-fix batch updates `requirements.txt`, install the inspected version into this environment as a temporary setup workaround:
+The requirements file installs the backend's declared Python dependencies, including Faster Whisper. Install FFmpeg separately using a trusted Windows distribution and confirm both `ffmpeg` and `ffprobe` resolve on `PATH`. The repository does not bundle these executables.
+
+## Backend smoke tests
+
+From the repository root, run the focused backend tests and check installed package compatibility in the active Python 3.12 environment:
 
 ```powershell
-python -m pip install faster-whisper==1.2.1
+Set-Location backend
+python -m unittest discover -s tests -v
+python -m pip check
 ```
 
-Install FFmpeg separately using a trusted Windows distribution and confirm both `ffmpeg` and `ffprobe` resolve on `PATH`. The repository does not bundle these executables.
+The tests use mocked executable discovery and subprocess results; they do not download Whisper models or process media. For a clean setup, create a new Python 3.12 virtual environment and install `backend\requirements.txt` before running these commands. The existing environment has not been treated as a fresh-install verification.
 
 Start the API from the `backend` directory:
 
@@ -78,4 +92,4 @@ Clip output is written under `backend\storage\clips` when launched as shown. The
 
 ## Development status
 
-The tracked tree currently has backend source and documentation only; `frontend/`, `bot/`, and `docs/` have no tracked implementation files apart from the documentation being established here. No test suite is currently present in the tracked files. See [Roadmap](docs/ROADMAP.md) for the proposed MVP sequence.
+The tracked tree currently has backend source and documentation only; `frontend/`, `bot/`, and `docs/` have no tracked feature implementation. Focused backend smoke tests are in `backend/tests/`; broader automated coverage is not yet present. See [Roadmap](docs/ROADMAP.md) for the proposed MVP sequence.
