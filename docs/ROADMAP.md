@@ -20,7 +20,7 @@ This roadmap is planned work, not a description of current functionality. It ref
 ## 3. Resource controls for the target machine
 
 - Make model size and CPU thread count configurable with conservative defaults.
-- Bound simultaneous transcription and rendering work.
+- [x] Bound simultaneous transcription and rendering work within one application process.
 - Measure memory use and runtime on the target 8 GB CPU-only Windows machine before tuning defaults.
 
 ## 4. Basic user workflow

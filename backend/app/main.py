@@ -98,28 +98,42 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from app.services.job_manager import (
+    InProcessJobManager,
+    JobManagerStopped,
+    JobQueueFull,
+)
 from app.services.runtime_checks import check_media_tools
 from app.services.media_paths import (
     MediaFileNotFound,
     MediaPathOutsideWorkspace,
     resolve_media_path,
 )
+from app.services.resource_limiter import media_resource_limiter
 from app.services.transcription_service import transcribe_audio
 from app.services.video_service import create_clip, get_video_duration, get_video_info
 
 logger = logging.getLogger(__name__)
 CLIPS_DIR = Path("storage/clips")
+MEDIA_BUSY_MESSAGE = "Media processing is busy. Try again later."
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    job_manager = InProcessJobManager()
+    job_manager.start()
+    app.state.clip_job_manager = job_manager
     try:
-        versions = check_media_tools()
-        logger.info("Media tools available: %s", "; ".join(versions.values()))
-    except RuntimeError as error:
-        logger.warning("Media tools unavailable: %s", error)
+        try:
+            versions = check_media_tools()
+            logger.info("Media tools available: %s", "; ".join(versions.values()))
+        except RuntimeError as error:
+            logger.warning("Media tools unavailable: %s", error)
 
-    yield
+        yield
+    finally:
+        job_manager.shutdown()
+        app.state.clip_job_manager = None
 
 
 app = FastAPI(title="Clipper AI", version="0.1.0", lifespan=lifespan)
@@ -148,6 +162,24 @@ def _resolve_input(path: str) -> Path:
         raise HTTPException(500, "Media workspace is unavailable.") from error
 
 
+def _validate_clip_request(req: ClipRequest) -> tuple[Path, float]:
+    media_path = _resolve_input(req.input_path)
+    try:
+        media_duration = get_video_duration(str(media_path))
+    except RuntimeError as error:
+        raise HTTPException(500, "Unable to inspect video duration.") from error
+    if req.start + req.duration > media_duration:
+        raise HTTPException(422, "Clip interval must fit within the video duration.")
+    return media_path, media_duration
+
+
+def _get_job_manager() -> InProcessJobManager:
+    manager = getattr(app.state, "clip_job_manager", None)
+    if manager is None:
+        raise HTTPException(503, "Clip job service is unavailable.")
+    return manager
+
+
 @app.get("/health")
 def health():
     return {"status": "healthy"}
@@ -168,21 +200,63 @@ def video_info(path: str):
 
 @app.post("/video/clip")
 def video_clip(req: ClipRequest):
-    media_path = _resolve_input(req.input_path)
-    try:
-        media_duration = get_video_duration(str(media_path))
-    except RuntimeError as error:
-        raise HTTPException(500, "Unable to inspect video duration.") from error
-    if req.start + req.duration > media_duration:
-        raise HTTPException(422, "Clip interval must fit within the video duration.")
-
-    CLIPS_DIR.mkdir(parents=True, exist_ok=True)
-    output = str(CLIPS_DIR / f"{uuid.uuid4().hex[:8]}.mp4")
-    try:
-        create_clip(str(media_path), output, req.start, req.duration, req.vertical)
-    except RuntimeError as error:
-        raise HTTPException(500, "Video clip processing failed.") from error
+    with media_resource_limiter.try_acquire() as acquired:
+        if not acquired:
+            raise HTTPException(429, MEDIA_BUSY_MESSAGE)
+        media_path, _ = _validate_clip_request(req)
+        CLIPS_DIR.mkdir(parents=True, exist_ok=True)
+        output = str(CLIPS_DIR / f"{uuid.uuid4().hex[:8]}.mp4")
+        try:
+            create_clip(str(media_path), output, req.start, req.duration, req.vertical)
+        except RuntimeError as error:
+            raise HTTPException(500, "Video clip processing failed.") from error
     return {"output": Path(output).name}
+
+
+@app.post("/jobs/clips", status_code=202)
+def submit_clip_job(req: ClipRequest):
+    manager = _get_job_manager()
+    try:
+        reservation = manager.reserve()
+    except JobQueueFull as error:
+        raise HTTPException(429, "Clip job queue is full. Try again later.") from error
+    except JobManagerStopped as error:
+        raise HTTPException(503, "Clip job service is unavailable.") from error
+
+    def render_clip() -> str:
+        with media_resource_limiter.acquire():
+            # Revalidate when execution begins in case the media changed while queued.
+            media_path, _ = _validate_clip_request(req)
+            CLIPS_DIR.mkdir(parents=True, exist_ok=True)
+            output = CLIPS_DIR / f"{uuid.uuid4().hex[:8]}.mp4"
+            create_clip(str(media_path), str(output), req.start, req.duration, req.vertical)
+            return output.name
+
+    try:
+        with media_resource_limiter.acquire():
+            _validate_clip_request(req)
+        return manager.submit_reserved(
+            reservation,
+            render_clip,
+            error_message="Video clip processing failed.",
+        )
+    except JobQueueFull as error:
+        manager.release(reservation)
+        raise HTTPException(429, "Clip job queue is full. Try again later.") from error
+    except JobManagerStopped as error:
+        manager.release(reservation)
+        raise HTTPException(503, "Clip job service is unavailable.") from error
+    except BaseException:
+        manager.release(reservation)
+        raise
+
+
+@app.get("/jobs/{job_id}")
+def get_clip_job(job_id: str):
+    job = _get_job_manager().get(job_id)
+    if job is None:
+        raise HTTPException(404, "Clip job not found.")
+    return job
 
 
 # @app.post("/video/transcribe")
@@ -201,8 +275,11 @@ class TranscribeRequest(PathRequest):
 @app.post("/video/transcribe")
 def video_transcribe(req: TranscribeRequest):
     media_path = _resolve_input(req.input_path)
-    try:
-        return transcribe_audio(str(media_path), hotwords=req.hotwords)
-    except Exception as error:
-        logger.exception("Transcription error")
-        raise HTTPException(500, "Transcription failed.") from error
+    with media_resource_limiter.try_acquire() as acquired:
+        if not acquired:
+            raise HTTPException(429, MEDIA_BUSY_MESSAGE)
+        try:
+            return transcribe_audio(str(media_path), hotwords=req.hotwords)
+        except Exception as error:
+            logger.exception("Transcription error")
+            raise HTTPException(500, "Transcription failed.") from error

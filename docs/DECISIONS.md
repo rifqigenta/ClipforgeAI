@@ -18,7 +18,11 @@ The current model setup uses CPU, `int8`, defaults to the `small` model, and cre
 
 ### Keep rendered clips as local files
 
-The current clip route writes generated MP4s under a relative `storage/clips` directory and returns the path. No database is currently used to track them.
+The current clip routes write generated MP4s under a relative `storage/clips` directory and return only the output filename. No database is currently used to track them.
+
+### Use a bounded in-process manager for background clip jobs
+
+Background clip rendering uses one standard-library worker with two additional admission slots by default. Admission is reserved before FFprobe validation. A process-local bounded semaphore allows one media-intensive task at a time across background clip rendering, synchronous clipping, and transcription. Shutdown waits up to 10 seconds by default; if active work remains, it retains `processing` status and its daemon worker may finish later. Job state is thread-safe and process-local, so it is lost on restart. The synchronous clip route remains available for compatibility.
 
 ### Avoid unnecessary infrastructure
 
@@ -27,7 +31,7 @@ For the approved MVP scope, do not add Redis, Kafka, Celery, paid APIs, or simil
 ## Known gaps (not decisions to preserve)
 
 - A clean Python 3.12 installation has not yet been verified in a separate environment.
-- FFmpeg and FFprobe subprocesses have finite timeouts, but jobs still lack cancellation, progress reporting, and an application-level concurrency bound. Resource controls remain roadmap work.
+- Jobs and media-intensive work are bounded within one process. Jobs still lack cancellation and progress reporting, and multiple application processes would each have their own limits.
 - The current default language is Indonesian (`id`) and model default is `small`; configurability and performance tuning remain planned work.
 
 ## Open

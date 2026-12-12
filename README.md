@@ -10,8 +10,10 @@ The intended deployment is a free, local Windows workflow that can run on a CPU-
 - `GET /video/info?path=<local-path>` reads container format metadata with `ffprobe`.
 - `POST /video/clip` creates a clip from a local file; vertical 720×1280 output is enabled by default.
 - `POST /video/transcribe` returns language, duration, transcript segments, and word timestamps.
+- `POST /jobs/clips` submits a validated clip-rendering job and returns HTTP 202 with its job ID.
+- `GET /jobs/{job_id}` returns the in-memory job status, timestamps, and completed output filename or a sanitized failure message.
 
-Media input paths must resolve inside the configured local media workspace. There is no upload interface, frontend, job queue, or persistent project database in the current implementation. See [Architecture](docs/ARCHITECTURE.md) for exact behavior and [Roadmap](docs/ROADMAP.md) for planned work.
+Media input paths must resolve inside the configured local media workspace. There is no upload interface, frontend, durable job queue, or persistent project database in the current implementation. See [Architecture](docs/ARCHITECTURE.md) for exact behavior and [Roadmap](docs/ROADMAP.md) for planned work.
 
 ## Prerequisites
 
@@ -37,6 +39,8 @@ $env:CLIPFORGE_MEDIA_DIR = 'D:\ClipForge\media'
 ```
 
 API requests may use a path relative to that workspace or an absolute path inside it. Paths that resolve outside the workspace, including traversal paths and external symlinks, are rejected. The API creates the default workspace when resolving an input.
+
+Background clip jobs use one processing worker and allow up to two additional admitted jobs (active plus waiting capacity is three). Admission is reserved before FFprobe validation, so a full queue returns HTTP 429 without probing the submitted file. A single shared process-local media permit serializes background clipping, synchronous clipping, and transcription to limit CPU/RAM pressure. Job state and history are held in memory and are lost when the API restarts. During shutdown, queued jobs are marked failed and the application waits up to 10 seconds by default. If active work exceeds that deadline, shutdown returns with its status still `processing`; its daemon worker may finish later, and the manager rejects further submissions once shutdown starts. The wait is configurable through the job manager constructor.
 
 ## Setup and run
 
@@ -71,7 +75,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 The server is local-only with this host setting. Interactive API documentation is available at `http://127.0.0.1:8000/docs` while it is running.
 
-The default transcription model is `small`, runs on CPU with `int8`, and defaults to Indonesian. The first transcription may fetch model files. `WHISPER_MODEL` can select a Faster Whisper model name supported by the installed package. On an 8 GB RAM machine, avoid running multiple transcriptions or renders at once; current code does not enforce a global workload limit.
+The default transcription model is `small`, runs on CPU with `int8`, and defaults to Indonesian. The first transcription may fetch model files. `WHISPER_MODEL` can select a Faster Whisper model name supported by the installed package. A shared process-local permit serializes background clipping, synchronous clipping, and transcription; synchronous clip and transcription requests return HTTP 429 when the permit is busy, while background clip jobs wait for it. This limits simultaneous media processing within one application process.
 
 ## Request examples
 
@@ -90,6 +94,12 @@ $body = @{
   vertical = $true
 } | ConvertTo-Json
 Invoke-RestMethod http://127.0.0.1:8000/video/clip -Method Post -ContentType 'application/json' -Body $body
+```
+
+```powershell
+$job = Invoke-RestMethod http://127.0.0.1:8000/jobs/clips -Method Post -ContentType 'application/json' -Body $body
+$job
+Invoke-RestMethod "http://127.0.0.1:8000/jobs/$($job.job_id)"
 ```
 
 ```powershell
