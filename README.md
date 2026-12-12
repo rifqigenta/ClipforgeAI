@@ -11,12 +11,13 @@ The intended deployment is a free, local Windows workflow that can run on a CPU-
 - `POST /video/clip` creates a clip from a local file; vertical 720×1280 output is enabled by default.
 - `POST /video/transcribe` returns language, duration, transcript segments, and word timestamps.
 
-These routes accept local filesystem paths. There is no upload interface, frontend, job queue, or persistent project database in the current implementation. See [Architecture](docs/ARCHITECTURE.md) for exact behavior and [Roadmap](docs/ROADMAP.md) for planned work.
+Media input paths must resolve inside the configured local media workspace. There is no upload interface, frontend, job queue, or persistent project database in the current implementation. See [Architecture](docs/ARCHITECTURE.md) for exact behavior and [Roadmap](docs/ROADMAP.md) for planned work.
 
 ## Prerequisites
 
 - Windows and Python 3.12 (the inspected local virtual environment uses Python 3.12).
 - FFmpeg and FFprobe available on `PATH`.
+- Media files stored inside the configured media workspace.
 - Internet access the first time a Faster Whisper model must be downloaded, unless the model is already cached. Inference then runs locally.
 
 The checked-in `backend/requirements.txt` declares the Python packages used by the backend, including `faster-whisper==1.2.1`. FFmpeg and FFprobe are external executables and are not installed by the Python requirements file. The backend checks both tools at startup and reports their versions. If either is unavailable, the API still starts, but video operations requiring these tools will fail until FFmpeg is installed and available on PATH.
@@ -28,6 +29,14 @@ Get-Command ffmpeg, ffprobe -ErrorAction Stop | Select-Object Name, Source
 ffmpeg -version
 ffprobe -version
 ```
+
+The media workspace defaults to `backend\storage\media`. To use a different directory, set `CLIPFORGE_MEDIA_DIR` before starting the API. The configured directory may be absolute; a relative value resolves from the backend directory. For example:
+
+```powershell
+$env:CLIPFORGE_MEDIA_DIR = 'D:\ClipForge\media'
+```
+
+API requests may use a path relative to that workspace or an absolute path inside it. Paths that resolve outside the workspace, including traversal paths and external symlinks, are rejected. The API creates the default workspace when resolving an input.
 
 ## Setup and run
 
@@ -70,12 +79,12 @@ Use paths that are accessible to the backend process. Requests below use PowerSh
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8000/health
-Invoke-RestMethod 'http://127.0.0.1:8000/video/info?path=C%3A%5CMedia%5Cinput.mp4'
+Invoke-RestMethod 'http://127.0.0.1:8000/video/info?path=input.mp4'
 ```
 
 ```powershell
 $body = @{
-  input_path = 'C:\Media\input.mp4'
+  input_path = 'input.mp4'
   start = 12
   duration = 30
   vertical = $true
@@ -84,11 +93,11 @@ Invoke-RestMethod http://127.0.0.1:8000/video/clip -Method Post -ContentType 'ap
 ```
 
 ```powershell
-$body = @{ input_path = 'C:\Media\input.mp4'; hotwords = 'ClipForge' } | ConvertTo-Json
+$body = @{ input_path = 'input.mp4'; hotwords = 'ClipForge' } | ConvertTo-Json
 Invoke-RestMethod http://127.0.0.1:8000/video/transcribe -Method Post -ContentType 'application/json' -Body $body
 ```
 
-Clip output is written under `backend\storage\clips` when launched as shown. The returned output is a filesystem path; the current API does not provide a download route.
+Clip output is written under `backend\storage\clips` when launched as shown. The API returns the output filename; it does not provide a download route.
 
 ## Development status
 

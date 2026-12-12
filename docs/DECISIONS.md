@@ -26,9 +26,8 @@ For the approved MVP scope, do not add Redis, Kafka, Celery, paid APIs, or simil
 
 ## Known gaps (not decisions to preserve)
 
-- `faster-whisper` is imported but missing from `backend/requirements.txt`. The inspected local virtual environment reports version **1.2.1**; add that exact pin in the dependency-fix batch.
-- API paths are currently accepted directly from clients. A constrained workspace or local import workflow is planned for safer media handling.
-- Current FFmpeg jobs have no timeout, cancellation, progress, or application-level concurrency bound. Resource controls are roadmap work.
+- A clean Python 3.12 installation has not yet been verified in a separate environment.
+- FFmpeg and FFprobe subprocesses have finite timeouts, but jobs still lack cancellation, progress reporting, and an application-level concurrency bound. Resource controls remain roadmap work.
 - The current default language is Indonesian (`id`) and model default is `small`; configurability and performance tuning remain planned work.
 
 ## Open

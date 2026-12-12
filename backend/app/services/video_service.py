@@ -71,28 +71,107 @@
 #   return output_path
 
 import json
+import math
+import os
 import subprocess
+import tempfile
+from pathlib import Path
 
 
-def _run(cmd: list[str]) -> str:
+PROBE_TIMEOUT_SECONDS = 15
+CLIP_TIMEOUT_SECONDS = 300
+
+
+def _run(cmd: list[str], timeout: int = PROBE_TIMEOUT_SECONDS) -> str:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
-    except subprocess.CalledProcessError as e:
-        raise RuntimeError(e.stderr[-500:]) from e
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=timeout,
+        )
+        return result.stdout
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("Media operation timed out.") from error
+    except FileNotFoundError as error:
+        raise RuntimeError("Required media tool is unavailable.") from error
+    except (subprocess.CalledProcessError, OSError) as error:
+        raise RuntimeError("Media operation failed.") from error
 
 
 def get_video_info(path: str) -> dict:
-    return json.loads(_run(["ffprobe", "-v", "quiet", "-show_format", "-of", "json", path]))
+    output = _run(
+        ["ffprobe", "-v", "quiet", "-show_format", "-of", "json", path]
+    )
+    try:
+        return json.loads(output)
+    except json.JSONDecodeError as error:
+        raise RuntimeError("Could not read video metadata.") from error
+
+
+def get_video_duration(path: str) -> float:
+    output = _run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            path,
+        ]
+    )
+    try:
+        duration = float(output.strip())
+    except ValueError as error:
+        raise RuntimeError("Could not determine video duration.") from error
+    if not math.isfinite(duration) or duration <= 0:
+        raise RuntimeError("Could not determine video duration.")
+    return duration
 
 
 def create_clip(input_path: str, output_path: str, start: float, duration: float, vertical: bool = True) -> str:
+    target = Path(output_path)
+    if target.exists():
+        raise RuntimeError("Output file already exists.")
+
+    try:
+        temp_fd, temp_name = tempfile.mkstemp(
+            prefix=f".{target.stem}.",
+            suffix=f".partial{target.suffix}",
+            dir=target.parent,
+        )
+        os.close(temp_fd)
+    except OSError as error:
+        raise RuntimeError("Could not prepare video output.") from error
+
+    temp_output = Path(temp_name)
     cmd = ["ffmpeg", "-y", "-ss", str(start), "-i", input_path, "-t", str(duration)]
     if vertical:
         cmd += ["-vf", "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280"]
     cmd += [
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
-        output_path,
+        str(temp_output),
     ]
-    _run(cmd)
+    try:
+        try:
+            _run(cmd, timeout=CLIP_TIMEOUT_SECONDS)
+            if not temp_output.is_file() or temp_output.stat().st_size == 0:
+                raise RuntimeError("Media processing produced no output.")
+            # Linking publishes atomically and fails if another file already exists.
+            os.link(temp_output, target)
+        except FileExistsError as error:
+            raise RuntimeError("Output file already exists.") from error
+        except RuntimeError:
+            raise
+        except Exception as error:
+            raise RuntimeError("Media operation failed.") from error
+    finally:
+        try:
+            temp_output.unlink(missing_ok=True)
+        except OSError:
+            pass
     return output_path

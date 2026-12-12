@@ -99,8 +99,13 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from app.services.runtime_checks import check_media_tools
+from app.services.media_paths import (
+    MediaFileNotFound,
+    MediaPathOutsideWorkspace,
+    resolve_media_path,
+)
 from app.services.transcription_service import transcribe_audio
-from app.services.video_service import create_clip, get_video_info
+from app.services.video_service import create_clip, get_video_duration, get_video_info
 
 logger = logging.getLogger(__name__)
 CLIPS_DIR = Path("storage/clips")
@@ -125,14 +130,22 @@ class PathRequest(BaseModel):
 
 
 class ClipRequest(PathRequest):
-    start: float = Field(ge=0)
-    duration: float = Field(gt=0, le=90)
+    start: float = Field(ge=0, allow_inf_nan=False)
+    duration: float = Field(gt=0, le=90, allow_inf_nan=False)
     vertical: bool = True
 
 
-def _require_file(path: str) -> None:
-    if not Path(path).is_file():
-        raise HTTPException(404, "Video not found")
+def _resolve_input(path: str) -> Path:
+    try:
+        return resolve_media_path(path)
+    except MediaPathOutsideWorkspace as error:
+        raise HTTPException(
+            400, "Media path must be inside the configured media workspace."
+        ) from error
+    except MediaFileNotFound as error:
+        raise HTTPException(404, "Media file not found in the configured workspace.") from error
+    except (OSError, RuntimeError) as error:
+        raise HTTPException(500, "Media workspace is unavailable.") from error
 
 
 @app.get("/health")
@@ -142,23 +155,34 @@ def health():
 
 @app.get("/video/info")
 def video_info(path: str):
-    _require_file(path)
+    media_path = _resolve_input(path)
     try:
-        return get_video_info(path)
-    except RuntimeError as e:
-        raise HTTPException(500, str(e))
+        metadata = get_video_info(str(media_path))
+    except RuntimeError as error:
+        raise HTTPException(500, "Unable to read video metadata.") from error
+    format_data = metadata.get("format")
+    if isinstance(format_data, dict):
+        format_data.pop("filename", None)
+    return metadata
 
 
 @app.post("/video/clip")
 def video_clip(req: ClipRequest):
-    _require_file(req.input_path)
+    media_path = _resolve_input(req.input_path)
+    try:
+        media_duration = get_video_duration(str(media_path))
+    except RuntimeError as error:
+        raise HTTPException(500, "Unable to inspect video duration.") from error
+    if req.start + req.duration > media_duration:
+        raise HTTPException(422, "Clip interval must fit within the video duration.")
+
     CLIPS_DIR.mkdir(parents=True, exist_ok=True)
     output = str(CLIPS_DIR / f"{uuid.uuid4().hex[:8]}.mp4")
     try:
-        create_clip(req.input_path, output, req.start, req.duration, req.vertical)
-    except RuntimeError as e:
-        raise HTTPException(500, str(e))
-    return {"output": output}
+        create_clip(str(media_path), output, req.start, req.duration, req.vertical)
+    except RuntimeError as error:
+        raise HTTPException(500, "Video clip processing failed.") from error
+    return {"output": Path(output).name}
 
 
 # @app.post("/video/transcribe")
@@ -176,9 +200,9 @@ class TranscribeRequest(PathRequest):
 
 @app.post("/video/transcribe")
 def video_transcribe(req: TranscribeRequest):
-    _require_file(req.input_path)
+    media_path = _resolve_input(req.input_path)
     try:
-        return transcribe_audio(req.input_path, hotwords=req.hotwords)
-    except Exception as e:
+        return transcribe_audio(str(media_path), hotwords=req.hotwords)
+    except Exception as error:
         logger.exception("Transcription error")
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, "Transcription failed.") from error

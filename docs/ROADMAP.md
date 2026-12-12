@@ -4,16 +4,18 @@ This roadmap is planned work, not a description of current functionality. It ref
 
 ## 1. Reproducible local setup
 
-- Add the inspected `faster-whisper==1.2.1` dependency pin in the dependency-fix batch.
-- Document and validate Python, FFmpeg/FFprobe, model caching/download, startup, and storage behavior.
+- [x] Add the inspected `faster-whisper==1.2.1` dependency pin.
+- [x] Document Python, FFmpeg/FFprobe, model caching/download, startup, and storage behavior.
+- [ ] Verify a clean installation in an isolated Python 3.12 environment.
 - Keep inference local and dependencies minimal.
 
 ## 2. Safer media operations
 
-- Constrain media access to an explicit local workspace or introduce a local upload/import workflow.
-- Validate requested clip intervals against media duration and stream metadata.
-- Add subprocess timeouts and reliable handling of failed or partial outputs.
-- Define output naming and cleanup behavior.
+- [x] Constrain media access to an explicit local workspace.
+- [x] Validate requested clip intervals against media duration.
+- [x] Add subprocess timeouts and cleanup of failed partial outputs.
+- [x] Define output filenames and failure cleanup behavior.
+- [ ] Define retention and expiration for completed outputs.
 
 ## 3. Resource controls for the target machine
 
