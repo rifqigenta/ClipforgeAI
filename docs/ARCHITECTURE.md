@@ -15,9 +15,9 @@ This document describes the checked-in implementation only. Planned components a
 - `backend/app/services/subtitle_service.py` validates transcript timing and builds bounded SRT cues and styled ASS subtitle events.
 - `backend/app/services/render_service.py` prepares clip-specific ASS subtitles and delegates atomic vertical MP4 rendering to the existing video service.
 - `backend/requirements.txt` pins FastAPI and its associated Python packages, including the imported `faster-whisper` package.
-- `bot/`, `frontend/`, and `docs/` had no tracked feature implementation before this documentation batch.
+- `frontend/` contains the Vite/React TypeScript dashboard, its API client, styles, and component/API contract tests. Vite proxies the local `/api` prefix to FastAPI.
 
-There is no database, durable or external job queue, upload subsystem, authentication layer, or inter-service network call in the tracked backend. Clip jobs use a bounded in-process queue.
+There is no database, durable or external job queue, authentication layer, or inter-service network call in the tracked backend. User-selected video uploads are streamed into the configured local media workspace; no cloud service or persistent upload database is used. Clip jobs use a bounded in-process queue.
 
 ## Request flow
 
@@ -30,6 +30,7 @@ Job state is process-local and is lost on restart. On shutdown, new admission st
 | Route | Implemented behavior |
 |---|---|
 | `GET /health` | Returns `{"status": "healthy"}`. |
+| `POST /media` | Streams an explicitly selected `application/octet-stream` video with a percent-encoded `X-Filename` header into the media workspace. It accepts MP4, MOV, MKV, WebM, AVI, and M4V files; enforces the byte cap while receiving chunks; probes duration and checks for a video stream with FFprobe; rejects empty, unreadable, unsupported, path-like, and colliding filenames; and returns only the relative `input_path` and `size_bytes`. The default cap is 1024 MiB, configurable from 1 to 8192 via `CLIPFORGE_MAX_UPLOAD_SIZE_MB`. |
 | `GET /video/info?path=...` | Requires an existing file inside the media workspace and returns JSON decoded from `ffprobe -show_format` without the source filename. It does not request stream details. |
 | `POST /video/clip` | Requires an existing input file inside the media workspace; accepts `start >= 0`, `0 < duration <= 90`, and `vertical` (default `true`). It validates the interval, writes through the output store, and returns the output filename. A busy media permit returns HTTP 429. |
 | `POST /video/transcribe` | Requires an existing input file inside the media workspace; accepts optional `hotwords`; returns detected language, media duration, segments, and word timestamp arrays. A busy media permit returns HTTP 429. |
@@ -44,7 +45,9 @@ Job state is process-local and is lost on restart. On shutdown, new admission st
 | `DELETE /clips/{filename}` | Deletes one managed clip; rejects invalid filenames with HTTP 400, missing files with HTTP 404, and files currently being written or streamed with HTTP 409. |
 | `POST /clips/cleanup` | Deletes old managed clips according to `CLIPFORGE_CLIP_RETENTION_DAYS`. Retention disabled returns zero deletions. |
 
-Input paths may be workspace-relative or absolute paths that resolve within the workspace. `CLIPFORGE_MEDIA_DIR` configures the workspace; its default is `backend/storage/media`. Traversal and paths resolving through symlinks outside the workspace are rejected. Input media is not uploaded by these routes; output downloads are limited to managed clips in the output directory.
+Input paths may be workspace-relative or absolute paths that resolve within the workspace. `CLIPFORGE_MEDIA_DIR` configures the workspace; its default is `backend/storage/media`. Traversal and paths resolving through symlinks outside the workspace are rejected. The dashboard does not read or submit the browser's absolute source path; an explicit file selection sends its bytes to `POST /media`, and the API returns the workspace-relative filename. Output downloads are limited to managed clips in the output directory.
+
+The frontend keeps the current transcript and highlight analysis in browser memory. Recent job IDs and states are saved in `sessionStorage` so active jobs can be rechecked after a reload in the same tab; backend job records remain process-local, so missing records after a backend restart are displayed as unavailable. The frontend reports the queued/processing/completed/failed states returned by the API and does not invent percentage progress. Vite's development and preview servers proxy `/api` to the configured local backend (`CLIPFORGE_API_TARGET`, default `http://127.0.0.1:8000`).
 
 ## Generated clip outputs
 

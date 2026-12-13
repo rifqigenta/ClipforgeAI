@@ -8,6 +8,14 @@ This log records current choices visible in the implementation and the project d
 
 The current API and service modules are the foundation. Keep the route-to-service structure straightforward and avoid introducing a separate service platform for the MVP.
 
+### Use a local React and TypeScript dashboard
+
+The dashboard is a separate Vite application using React and TypeScript. It runs on loopback and proxies its `/api` requests to the local FastAPI server. The browser stores no media or transcript project database; only recent in-process job snapshots are retained in session storage to recover polling after a page reload. This keeps the UI independent from backend route modules without adding hosted services or a frontend server runtime.
+
+### Stream explicitly selected video into the media workspace
+
+The browser cannot safely provide a usable local filesystem path to the backend. `POST /media` accepts a user-selected file as a bounded `application/octet-stream` stream, validates the filename and video with FFprobe, and publishes it without overwriting an existing workspace file. It returns only the relative filename and byte size. The default upload cap is 1024 MiB and can be configured within a bounded 1–8192 MiB range. This avoids adding a multipart dependency, arbitrary path access, or a cloud upload service.
+
 ### Process media locally
 
 The existing service invokes local FFmpeg/FFprobe and Faster Whisper CPU inference. The product direction is free and local-first; media processing should remain local by default and avoid paid APIs.
@@ -48,7 +56,6 @@ For the approved MVP scope, do not add Redis, Kafka, Celery, paid APIs, or simil
 
 ## Known gaps (not decisions to preserve)
 
-- A clean Python 3.12 installation has not yet been verified in a separate environment.
 - Jobs and media-intensive work are bounded within one process. Jobs still lack cancellation and progress reporting, and multiple application processes would each have their own limits.
 - Output locking and retention coordination are process-local; run one backend process for consistent application-managed operations. Retention remains disabled unless explicitly configured. External filesystem mutation is unsupported, and sidecars do not defend against a malicious same-user process.
 - Loss or corruption of the ownership key makes existing signed outputs unavailable through output APIs until the original key is restored. The application will not silently replace it when sidecars are present.
@@ -57,5 +64,4 @@ For the approved MVP scope, do not add Redis, Kafka, Celery, paid APIs, or simil
 ## Open
 
 - Whether media is selected through a bounded folder or copied into an application-managed workspace.
-- Which frontend approach best fits a local Windows workflow.
 - Measured model and FFmpeg resource settings for representative target-machine hardware.

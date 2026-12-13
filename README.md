@@ -1,12 +1,13 @@
 # ClipForge AI
 
-ClipForge AI is an early-stage, local-first video clipping project. The tracked implementation currently contains a FastAPI backend for video metadata, clip rendering, speech transcription, and transcript-based highlight candidate ranking. A frontend, bot, and the rest of an end-to-end MVP are not implemented in the tracked repository.
+ClipForge AI is an early-stage, local-first video clipping project. The tracked implementation contains a FastAPI backend and a TypeScript React dashboard for importing local video, reviewing transcripts and heuristic highlight candidates, and rendering clips. A Telegram bot is not implemented.
 
 The intended deployment is a free, local Windows workflow that can run on a CPU-only machine with about 8 GB RAM. Transcription currently uses Faster Whisper on CPU; FFmpeg handles video rendering.
 
 ## Current backend features
 
 - `GET /health` returns a health status.
+- `POST /media` streams a selected video into the configured media workspace, validates its duration and video stream with FFprobe, and returns only its workspace-relative filename and byte size.
 - `GET /video/info?path=<local-path>` reads container format metadata with `ffprobe`.
 - `POST /video/clip` creates a clip from a local file; vertical 720×1280 output is enabled by default.
 - `POST /video/transcribe` returns language, duration, transcript segments, and word timestamps.
@@ -20,7 +21,7 @@ The intended deployment is a free, local Windows workflow that can run on a CPU-
 - `GET /clips/{filename}/download` downloads a generated clip as an attachment.
 - `DELETE /clips/{filename}` deletes one generated clip; `POST /clips/cleanup` applies configured retention.
 
-Media input paths must resolve inside the configured local media workspace. There is no upload interface, frontend, durable job queue, or persistent project database in the current implementation. See [Architecture](docs/ARCHITECTURE.md) for exact behavior and [Roadmap](docs/ROADMAP.md) for planned work.
+Media input paths must resolve inside the configured local media workspace. The dashboard uploads only after a user selects a file, uses a bounded streaming upload, and never exposes the browser machine's absolute source path. There is no durable job queue or persistent project database. See [Architecture](docs/ARCHITECTURE.md) for exact behavior and [Roadmap](docs/ROADMAP.md) for planned work.
 
 ## Prerequisites
 
@@ -99,7 +100,7 @@ python -m unittest discover -s tests -v
 python -m pip check
 ```
 
-The tests use mocked executable discovery and subprocess results; they do not download Whisper models or process media. For a clean setup, create a new Python 3.12 virtual environment and install `backend\requirements.txt` before running these commands. The existing environment has not been treated as a fresh-install verification.
+The tests use mocked executable discovery and subprocess results; they do not download Whisper models or process media. Batch 8 verified the requirements in a fresh isolated Python 3.12 environment, ran the backend suite there, and removed that temporary environment afterward.
 
 Start the API from the `backend` directory:
 
@@ -109,6 +110,23 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 The server is local-only with this host setting. Interactive API documentation is available at `http://127.0.0.1:8000/docs` while it is running.
+
+## Local dashboard
+
+The dashboard uses Node.js 20 or newer. From the repository root, install its locked dependencies and start the Vite development server:
+
+```powershell
+Set-Location frontend
+Copy-Item .env.example .env
+npm ci
+npm run dev
+```
+
+Open `http://127.0.0.1:5173`. In another terminal, start the backend using the Python setup above. Vite forwards `/api` requests to `http://127.0.0.1:8000`; set `CLIPFORGE_API_TARGET` in `frontend/.env` if the backend listens on another local address. `VITE_API_BASE_URL` defaults to `/api` and controls the frontend API prefix. For a local production preview, run `npm run build` and then `npm run preview`; the preview server uses the same local API proxy.
+
+The workflow is: select a supported video (MP4, MOV, MKV, WebM, AVI, or M4V), wait for upload and FFprobe validation, transcribe locally, review timestamped transcript segments, analyze and select heuristic highlight candidates, and queue either a subtitle-burned vertical render or a quick clip. Recent job states are polled from the in-memory backend API; the API does not provide percentage progress and loses job history when it restarts. Completed managed clips can be previewed and downloaded in the dashboard. Run `npm run test` for the frontend contract/component tests, `npm run build` for a production build, and `npm audit` to check the locked frontend packages.
+
+`POST /media` accepts video bytes as `application/octet-stream` and the percent-encoded original filename in `X-Filename`. It streams at most `CLIPFORGE_MAX_UPLOAD_SIZE_MB` MiB (default 1024; accepted configuration 1–8192), rejects unsupported or unreadable videos and filename paths, avoids overwriting an existing workspace file, and returns `{ "input_path": "relative-name.mp4", "size_bytes": 123 }`. No upload dependency or multipart parser is required.
 
 The default transcription model is `small`, runs on CPU with `int8`, and defaults to Indonesian. The first transcription may fetch model files. `WHISPER_MODEL` can select a Faster Whisper model name supported by the installed package. A shared process-local permit serializes background clipping, synchronous clipping, and transcription; synchronous clip and transcription requests return HTTP 429 when the permit is busy, while background clip jobs wait for it. Highlight analysis uses a separate one-request permit. These limits apply within one application process.
 
@@ -155,4 +173,4 @@ Clip output is written under `backend\storage\clips` when launched as shown. The
 
 ## Development status
 
-Automated backend tests cover runtime prerequisite checks; media path, clip interval, and processing safety; background job lifecycle and admission; shared resource limiting; output ownership and lifecycle; transcript highlight analysis; subtitle generation/templates; rendering command construction and route integration; and FastAPI routes through ASGI tests. Output coverage includes pagination, preview/download headers, byte ranges, deletion, cleanup, and active reader/writer protection. POSIX-only directory-handle and conditional-cleanup cases are skipped on Windows, and symlink tests may skip when the host cannot create symlinks. The suite does not execute real FFmpeg renders or Whisper inference, exercise external filesystem races, multi-process coordination, frontend behavior, or a fresh Python environment. See [Roadmap](docs/ROADMAP.md) for remaining MVP work.
+Automated backend tests cover runtime prerequisite checks; media path, upload, clip interval, and processing safety; background job lifecycle and admission; shared resource limiting; output ownership and lifecycle; transcript highlight analysis; subtitle generation/templates; rendering command construction and route integration; and FastAPI routes through ASGI tests. Output coverage includes pagination, preview/download headers, byte ranges, deletion, cleanup, and active reader/writer protection. Frontend tests cover API request contracts and dashboard review components. POSIX-only directory-handle and conditional-cleanup cases are skipped on Windows, and symlink tests may skip when the host cannot create symlinks. Automated checks do not execute real FFmpeg renders or Whisper inference, exercise external filesystem races, or validate multi-process coordination. See [Roadmap](docs/ROADMAP.md) for remaining MVP work.

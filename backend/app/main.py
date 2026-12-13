@@ -92,11 +92,14 @@
 
 import asyncio
 import logging
+import os
+import tempfile
 from contextlib import asynccontextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
+from urllib.parse import unquote
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field, field_validator
 from starlette.responses import Response, StreamingResponse
 
@@ -136,6 +139,7 @@ from app.services.runtime_checks import check_media_tools
 from app.services.media_paths import (
     MediaFileNotFound,
     MediaPathOutsideWorkspace,
+    get_media_workspace,
     resolve_media_path,
 )
 from app.request_body_limits import (
@@ -145,12 +149,32 @@ from app.request_body_limits import (
 )
 from app.services.resource_limiter import MediaResourceLimiter, media_resource_limiter
 from app.services.transcription_service import transcribe_audio
-from app.services.video_service import create_clip, get_video_duration, get_video_info
+from app.services.video_service import create_clip, get_video_duration, get_video_info, has_video_stream
 
 logger = logging.getLogger(__name__)
 CLIPS_DIR = Path("storage/clips")
 MEDIA_BUSY_MESSAGE = "Media processing is busy. Try again later."
 clip_output_store = ClipOutputStore(lambda: CLIPS_DIR)
+MEDIA_UPLOAD_LIMIT_ENV = "CLIPFORGE_MAX_UPLOAD_SIZE_MB"
+DEFAULT_MEDIA_UPLOAD_LIMIT_MB = 1024
+MAX_MEDIA_UPLOAD_LIMIT_MB = 8192
+
+
+def _configured_upload_limit() -> int:
+    value = os.getenv(MEDIA_UPLOAD_LIMIT_ENV, str(DEFAULT_MEDIA_UPLOAD_LIMIT_MB))
+    try:
+        limit_mb = int(value)
+    except ValueError as error:
+        raise RuntimeError(f"{MEDIA_UPLOAD_LIMIT_ENV} must be an integer MiB value.") from error
+    if not 1 <= limit_mb <= MAX_MEDIA_UPLOAD_LIMIT_MB:
+        raise RuntimeError(
+            f"{MEDIA_UPLOAD_LIMIT_ENV} must be between 1 and {MAX_MEDIA_UPLOAD_LIMIT_MB} MiB."
+        )
+    return limit_mb * 1024 * 1024
+
+
+MAX_MEDIA_UPLOAD_BYTES = _configured_upload_limit()
+SUPPORTED_MEDIA_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 
 
 class _LeasedStreamingResponse(StreamingResponse):
@@ -339,6 +363,91 @@ def video_info(path: str):
     if isinstance(format_data, dict):
         format_data.pop("filename", None)
     return metadata
+
+
+def _validate_upload_filename(filename: str | None) -> str:
+    if not filename or len(filename) > 160 or filename.strip() != filename:
+        raise HTTPException(422, "Choose a supported video file with a valid filename.")
+    if (
+        Path(filename).name != filename
+        or PureWindowsPath(filename).name != filename
+        or any(ord(character) < 32 or character in '<>:"/\\|?*' for character in filename)
+    ):
+        raise HTTPException(422, "The filename must not contain a path or reserved characters.")
+    if Path(filename).suffix.lower() not in SUPPORTED_MEDIA_EXTENSIONS:
+        raise HTTPException(415, "Supported video types are MP4, MOV, MKV, WebM, AVI, and M4V.")
+    if Path(filename).stem.upper().split(".")[0] in {
+        "CON", "PRN", "AUX", "NUL", *(f"COM{index}" for index in range(1, 10)),
+        *(f"LPT{index}" for index in range(1, 10)),
+    }:
+        raise HTTPException(422, "This filename is reserved by Windows.")
+    return filename
+
+
+@app.post("/media", status_code=201)
+async def upload_media(request: Request, x_filename: str | None = Header(default=None)):
+    """Stream a user-selected video into the configured media workspace."""
+    try:
+        filename = _validate_upload_filename(unquote(x_filename) if x_filename else None)
+    except (UnicodeError, ValueError) as error:
+        raise HTTPException(422, "Choose a supported video file with a valid filename.") from error
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            declared_size = int(content_length)
+        except ValueError as error:
+            raise HTTPException(400, "Invalid upload content length.") from error
+        if declared_size > MAX_MEDIA_UPLOAD_BYTES:
+            raise HTTPException(413, "Upload exceeds the configured media size limit.")
+
+    try:
+        workspace = get_media_workspace()
+        workspace.mkdir(parents=True, exist_ok=True)
+        target = workspace / filename
+        if target.exists():
+            raise HTTPException(409, "A media file with this name already exists in the workspace.")
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=".clipforge-upload-", suffix=".partial", dir=workspace
+        )
+    except HTTPException:
+        raise
+    except (OSError, RuntimeError, ValueError) as error:
+        raise HTTPException(500, "Media workspace is unavailable.") from error
+
+    total = 0
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > MAX_MEDIA_UPLOAD_BYTES:
+                    raise HTTPException(413, "Upload exceeds the configured media size limit.")
+                output.write(chunk)
+        if total == 0:
+            raise HTTPException(422, "The selected video file is empty.")
+        temporary_path = Path(temporary_name)
+        try:
+            await asyncio.to_thread(get_video_duration, str(temporary_path))
+            has_video = await asyncio.to_thread(has_video_stream, str(temporary_path))
+        except RuntimeError as error:
+            raise HTTPException(422, "The uploaded file is not a readable video.") from error
+        if not has_video:
+            raise HTTPException(422, "The uploaded file does not contain a video stream.")
+        try:
+            os.link(temporary_path, target)
+        except FileExistsError as error:
+            raise HTTPException(409, "A media file with this name already exists in the workspace.") from error
+        temporary_path.unlink()
+    except HTTPException:
+        raise
+    except OSError as error:
+        raise HTTPException(500, "Unable to save the uploaded video.") from error
+    finally:
+        try:
+            Path(temporary_name).unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Could not remove a temporary media upload file.")
+
+    return {"input_path": filename, "size_bytes": total}
 
 
 @app.post("/video/clip")

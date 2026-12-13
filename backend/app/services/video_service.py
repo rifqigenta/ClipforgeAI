@@ -233,6 +233,31 @@ def get_video_duration(path: str) -> float:
     return duration
 
 
+def has_video_stream(path: str) -> bool:
+    output = _run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "json",
+            path,
+        ]
+    )
+    try:
+        payload = json.loads(output)
+    except (json.JSONDecodeError, AttributeError) as error:
+        raise RuntimeError("Could not inspect video streams.") from error
+    if not isinstance(payload, dict) or not isinstance(payload.get("streams", []), list):
+        raise RuntimeError("Could not inspect video streams.")
+    streams = payload.get("streams", [])
+    return any(isinstance(stream, dict) and stream.get("codec_type") == "video" for stream in streams)
+
+
 def create_clip(
     input_path: str,
     output_path: str,

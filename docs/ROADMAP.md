@@ -24,9 +24,9 @@ This roadmap is planned work, not a description of current functionality. It ref
 - [x] Bound simultaneous transcription and rendering work within one application process.
 - Measure memory use and runtime on the target 8 GB CPU-only Windows machine before tuning defaults.
 
-## 4. Basic user workflow
+## 4. Batch 9 — Frontend Dashboard
 
-- Build a local interface to import media, submit work, show progress and errors, review transcripts and clips, and preview or download rendered files.
+- [x] Build a local interface to import media, submit work, show progress and errors, review transcripts and clips, and preview or download rendered files.
 - Keep any new API behavior aligned with the existing FastAPI backend and document it only after implementation.
 
 ## 5. Transcript-based clip selection and captions

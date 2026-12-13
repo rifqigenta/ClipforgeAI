@@ -1,0 +1,375 @@
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { api, formatApiError, isSupportedVideo, ApiError } from "./api";
+import type { Clip, HighlightCandidate, HighlightResult, Job, JobStatus, SubtitleSettings, Transcription, UploadedMedia } from "./types";
+
+const JOB_STORAGE_KEY = "clipforge.jobs.v1";
+const TEMPLATE_DEFAULTS = {
+  template_id: "clean" as const,
+  font_size: 48,
+  margin_vertical: 110,
+  margin_horizontal: 48,
+  text_color: "#FFFFFF",
+  highlight_color: "#00D7FF",
+  outline_width: 3,
+  background: false,
+  background_color: "#101010",
+  background_opacity: 65,
+  alignment: 2 as const,
+};
+
+function readSavedJobs(): Job[] {
+  try {
+    const value: unknown = JSON.parse(sessionStorage.getItem(JOB_STORAGE_KEY) ?? "[]");
+    return Array.isArray(value) ? value.filter((job): job is Job => typeof job?.job_id === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+export function formatTime(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const remainder = safe % 60;
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`
+    : `${minutes}:${String(remainder).padStart(2, "0")}`;
+}
+
+export function StatusBadge({ status }: { status: JobStatus }) {
+  const labels: Record<JobStatus, string> = {
+    queued: "Queued",
+    processing: "In progress",
+    completed: "Ready",
+    failed: "Failed",
+  };
+  return <span className={`status-badge status-${status}`}><i aria-hidden="true" />{labels[status]}</span>;
+}
+
+export function HighlightCard({ candidate, selected, onSelect }: {
+  candidate: HighlightCandidate;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  return (
+    <button className={`highlight-card${selected ? " selected" : ""}`} onClick={onSelect} aria-pressed={selected}>
+      <span className="candidate-topline"><span className="candidate-rank">#{String(candidate.rank).padStart(2, "0")}</span><span className="score-pill">{candidate.score.toFixed(1)} <small>/ 100</small></span></span>
+      <span className="candidate-time">{formatTime(candidate.start)} <span>→</span> {formatTime(candidate.end)} <small>{Math.round(candidate.duration)} sec</small></span>
+      <span className="candidate-excerpt">“{candidate.transcript_excerpt || "No transcript excerpt available."}”</span>
+      <span className="reason-list">{candidate.reasons.map((reason) => <span key={reason}>{reason}</span>)}</span>
+      <span className="component-list">{Object.entries(candidate.score_components).map(([key, value]) => <span key={key}><small>{key.replaceAll("_", " ")}</small><b>{Math.round(value * 100)}</b></span>)}</span>
+      <span className="candidate-select">{selected ? "Selected for render" : "Select this moment"}<span aria-hidden="true">↗</span></span>
+    </button>
+  );
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function Icon({ name }: { name: "grid" | "film" | "wave" | "spark" | "folder" | "sun" | "moon" | "upload" | "play" | "download" | "refresh" | "check" | "clock" }) {
+  const paths: Record<typeof name, ReactNode> = {
+    grid: <><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></>,
+    film: <><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4m-4 6h4m10-6h4m-4 6h4"/></>,
+    wave: <path d="M3 12h2l2-7 4 14 4-14 3 14 2-7h2"/>,
+    spark: <><path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z"/><path d="m19 15 .9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15Z"/></>,
+    folder: <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>,
+    sun: <><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></>,
+    moon: <path d="M20.8 13A8.7 8.7 0 0 1 11 3.2 8.9 8.9 0 1 0 20.8 13Z"/>,
+    upload: <><path d="M12 16V4m-5 5 5-5 5 5"/><path d="M4 16v4h16v-4"/></>,
+    play: <path d="m8 5 12 7-12 7V5Z"/>,
+    download: <><path d="M12 3v12m-5-5 5 5 5-5"/><path d="M4 17v4h16v-4"/></>,
+    refresh: <><path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.6 9a7 7 0 0 1 11.7-2L20 12M4 12l2.7 5a7 7 0 0 0 11.7-2"/></>,
+    check: <path d="m5 12 4 4L19 6"/>,
+    clock: <><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></>,
+  };
+  return <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name]}</svg>;
+}
+
+export default function App() {
+  const [media, setMedia] = useState<UploadedMedia | null>(null);
+  const [selectedFileName, setSelectedFileName] = useState("");
+  const [uploadState, setUploadState] = useState<"idle" | "uploading">("idle");
+  const [uploadError, setUploadError] = useState("");
+  const [transcription, setTranscription] = useState<Transcription | null>(null);
+  const [transcribing, setTranscribing] = useState(false);
+  const [transcriptError, setTranscriptError] = useState("");
+  const [highlights, setHighlights] = useState<HighlightResult | null>(null);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [highlightError, setHighlightError] = useState("");
+  const [selectedCandidate, setSelectedCandidate] = useState<HighlightCandidate | null>(null);
+  const [clips, setClips] = useState<Clip[]>([]);
+  const [clipsTotal, setClipsTotal] = useState(0);
+  const [clipsError, setClipsError] = useState("");
+  const [loadingMoreClips, setLoadingMoreClips] = useState(false);
+  const [jobs, setJobs] = useState<Job[]>(readSavedJobs);
+  const [jobErrors, setJobErrors] = useState<Record<string, string>>({});
+  const [quickStart, setQuickStart] = useState("0");
+  const [quickDuration, setQuickDuration] = useState("30");
+  const [rendering, setRendering] = useState(false);
+  const [subtitles, setSubtitles] = useState<SubtitleSettings>(TEMPLATE_DEFAULTS);
+  const [theme, setTheme] = useState<"light" | "dark">(() => {
+    try { return localStorage.getItem("clipforge.theme") === "dark" ? "dark" : "light"; } catch { return "light"; }
+  });
+  const [dragging, setDragging] = useState(false);
+  const [previewErrors, setPreviewErrors] = useState<Record<string, boolean>>({});
+  const [notice, setNotice] = useState("");
+
+  const refreshClips = useCallback(async () => {
+    try {
+      const result = await api.listClips();
+      setClips(result.clips);
+      setClipsTotal(result.total);
+      setClipsError("");
+    } catch (error) {
+      setClipsError(formatApiError(error));
+    }
+  }, []);
+
+  const loadMoreClips = async () => {
+    setLoadingMoreClips(true);
+    try {
+      const result = await api.listClips(100, clips.length);
+      setClips((current) => [...current, ...result.clips]);
+      setClipsTotal(result.total);
+      setClipsError("");
+    } catch (error) {
+      setClipsError(formatApiError(error));
+    } finally {
+      setLoadingMoreClips(false);
+    }
+  };
+
+  useEffect(() => { void refreshClips(); }, [refreshClips]);
+  useEffect(() => {
+    try { sessionStorage.setItem(JOB_STORAGE_KEY, JSON.stringify(jobs)); } catch { /* storage can be disabled */ }
+  }, [jobs]);
+  useEffect(() => {
+    try { localStorage.setItem("clipforge.theme", theme); } catch { /* storage can be disabled */ }
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  const activeJobIds = useMemo(() => jobs.filter((job) => job.status === "queued" || job.status === "processing").map((job) => job.job_id), [jobs]);
+  useEffect(() => {
+    if (!activeJobIds.length) return;
+    let stopped = false;
+    const activeIds = new Set(activeJobIds);
+    const poll = async () => {
+      const results = await Promise.all(jobs.filter((job) => activeIds.has(job.job_id)).map(async (job) => {
+        try {
+          const latest = await api.getJob(job.job_id);
+          return { job: latest, error: "" };
+        } catch (error) {
+          const unavailable = error instanceof ApiError && error.status === 404;
+          return {
+            job: unavailable ? { ...job, status: "failed" as const, error: "Job history is unavailable; the backend may have restarted." } : job,
+            error: unavailable ? "This job is no longer available (the backend may have restarted)." : formatApiError(error),
+          };
+        }
+      }));
+      if (stopped) return;
+      setJobs((current) => current.map((job) => results.find((result) => result.job.job_id === job.job_id)?.job ?? job));
+      setJobErrors(Object.fromEntries(results.filter((result) => result.error).map((result) => [result.job.job_id, result.error])));
+      if (results.some((result) => result.job.status === "completed")) void refreshClips();
+    };
+    void poll();
+    const timer = window.setInterval(() => { void poll(); }, 2500);
+    return () => { stopped = true; window.clearInterval(timer); };
+  }, [activeJobIds.join(","), refreshClips]);
+
+  const importFile = async (file: File) => {
+    setUploadError("");
+    setNotice("");
+    setSelectedFileName(file.name);
+    setMedia(null);
+    setTranscription(null);
+    setHighlights(null);
+    setSelectedCandidate(null);
+    if (!isSupportedVideo(file)) {
+      setUploadError("Choose a video in MP4, MOV, MKV, WebM, AVI, or M4V format.");
+      return;
+    }
+    if (file.size === 0) {
+      setUploadError("This file is empty. Choose a video with content.");
+      return;
+    }
+    setUploadState("uploading");
+    try {
+      const uploaded = await api.uploadMedia(file);
+      setMedia(uploaded);
+      setNotice("Video imported and validated. It is stored in your local media workspace.");
+    } catch (error) {
+      setUploadError(formatApiError(error));
+    } finally {
+      setUploadState("idle");
+    }
+  };
+
+  const runTranscription = async () => {
+    if (!media) return;
+    setTranscribing(true);
+    setTranscriptError("");
+    setHighlights(null);
+    setSelectedCandidate(null);
+    try {
+      const result = await api.transcribe(media.input_path);
+      setTranscription(result);
+      setNotice("Transcription is ready for review.");
+    } catch (error) {
+      setTranscriptError(formatApiError(error));
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const runHighlights = async () => {
+    if (!transcription) return;
+    setAnalyzing(true);
+    setHighlightError("");
+    try {
+      const result = await api.analyzeHighlights(transcription);
+      setHighlights(result);
+      setSelectedCandidate(result.candidates[0] ?? null);
+      setNotice(result.candidate_count ? "Candidate moments are ready to review." : "No highlight candidates were found for this transcript.");
+    } catch (error) {
+      setHighlightError(formatApiError(error));
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const addJob = (job: Job) => setJobs((current) => [job, ...current.filter((item) => item.job_id !== job.job_id)].slice(0, 12));
+
+  const submitQuickClip = async () => {
+    if (!media) return;
+    const start = Number(quickStart);
+    const duration = Number(quickDuration);
+    if (!Number.isFinite(start) || !Number.isFinite(duration) || start < 0 || duration <= 0 || duration > 90) {
+      setNotice("Enter a start time of 0 or more and a duration between 1 and 90 seconds.");
+      return;
+    }
+    if (transcription && start + duration > transcription.duration) {
+      setNotice(`This clip ends beyond the source duration (${formatTime(transcription.duration)}).`);
+      return;
+    }
+    setRendering(true);
+    setNotice("");
+    try {
+      const job = await api.quickClip(media.input_path, start, duration);
+      addJob(job);
+      setNotice("Clip job queued. Status will update here while it runs.");
+    } catch (error) {
+      setNotice(formatApiError(error));
+    } finally {
+      setRendering(false);
+    }
+  };
+
+  const submitRender = async () => {
+    if (!media || !transcription || !selectedCandidate) return;
+    setRendering(true);
+    setNotice("");
+    try {
+      const job = await api.render(media.input_path, selectedCandidate, transcription, subtitles);
+      addJob(job);
+      setNotice("Vertical render queued. Its status will update here while it runs.");
+    } catch (error) {
+      setNotice(formatApiError(error));
+    } finally {
+      setRendering(false);
+    }
+  };
+
+  return (
+    <div className="app-frame" data-testid="dashboard" data-theme={theme}>
+      <aside className="sidebar">
+        <a href="#workspace" className="brand" aria-label="ClipForge home"><span className="brand-mark"><span /><span /><span /></span><span>clipforge<small>LOCAL STUDIO</small></span></a>
+        <div className="sidebar-label">WORKSPACE</div>
+        <nav className="side-nav" aria-label="Main navigation">
+          <a className="nav-link active" href="#workspace"><Icon name="grid"/><span>Overview</span><b className="nav-dot"/></a>
+          <a className="nav-link" href="#transcript"><Icon name="wave"/><span>Transcript</span></a>
+          <a className="nav-link" href="#highlights"><Icon name="spark"/><span>Highlights</span></a>
+          <a className="nav-link" href="#clips"><Icon name="film"/><span>Rendered clips</span><em>{clipsTotal}</em></a>
+        </nav>
+        <div className="sidebar-spacer" />
+        <div className="local-card"><span className="local-indicator"/><div><b>Running on your machine</b><small>Media stays in your workspace</small></div></div>
+        <div className="sidebar-foot"><span>CLIPFORGE AI</span><span>v0.1 · LOCAL</span></div>
+      </aside>
+
+      <main className="main-content" id="workspace">
+        <header className="topbar"><div className="mobile-brand"><span className="brand-mark"><span/><span/><span/></span>clipforge</div><div className="breadcrumb"><span>Workspace</span><b>/</b><strong>Overview</strong></div><div className="topbar-actions"><span className="connection-pill"><i/>Local API</span><button className="icon-button theme-toggle" onClick={() => setTheme(theme === "dark" ? "light" : "dark")} aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}><Icon name={theme === "dark" ? "sun" : "moon"}/></button></div></header>
+
+        <section className="page-heading"><div><div className="eyebrow"><span className="eyebrow-line"/> YOUR VIDEO WORKSPACE</div><h1>Make every moment <span>count.</span></h1><p>Bring in a video, review the transcript, and shape the clips worth sharing.</p></div><div className="heading-chip"><span className="chip-icon"><Icon name="wave"/></span><span><b>Local-first</b><small>Private by design</small></span></div></section>
+
+        {notice && <div className="notice-banner" role="status"><Icon name="check"/><span>{notice}</span><button aria-label="Dismiss notice" onClick={() => setNotice("")}>×</button></div>}
+
+        <section className="workflow-strip" aria-label="Workflow steps">
+          <a className={`workflow-step ${media ? "done" : "current"}`} href="#import"><span className="step-number">{media ? <Icon name="check"/> : "01"}</span><span><b>Import media</b><small>Choose a source video</small></span></a><span className="step-connector"/>
+          <a className={`workflow-step ${transcription ? "done" : media ? "current" : ""}`} href="#transcript"><span className="step-number">{transcription ? <Icon name="check"/> : "02"}</span><span><b>Review transcript</b><small>Transcribe and inspect</small></span></a><span className="step-connector"/>
+          <a className={`workflow-step ${highlights ? "done" : transcription ? "current" : ""}`} href="#highlights"><span className="step-number">{highlights ? <Icon name="check"/> : "03"}</span><span><b>Pick highlights</b><small>Review moments</small></span></a><span className="step-connector"/>
+          <a className={`workflow-step ${jobs.some((job) => job.status === "completed") ? "done" : ""}`} href="#clips"><span className="step-number">{jobs.some((job) => job.status === "completed") ? <Icon name="check"/> : "04"}</span><span><b>Render & export</b><small>Preview your clips</small></span></a>
+        </section>
+
+        <section className="section-block" id="import">
+          <div className="section-title"><div><span className="section-kicker">01 — SOURCE</span><h2>Start with a video</h2></div><span className="section-aside">Your file is copied to the configured local media workspace.</span></div>
+          <div className={`import-panel${dragging ? " dragging" : ""}${media ? " has-media" : ""}`} onDragOver={(event) => { event.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={(event) => { event.preventDefault(); setDragging(false); const file = event.dataTransfer.files[0]; if (file) void importFile(file); }}>
+            <input id="media-picker" aria-label="Choose a video file" className="file-input" type="file" accept="video/mp4,video/quicktime,video/x-matroska,video/webm,video/x-msvideo,video/x-m4v,.mp4,.mov,.mkv,.webm,.avi,.m4v" onChange={(event) => { const file = event.currentTarget.files?.[0]; if (file) void importFile(file); event.currentTarget.value = ""; }}/>
+            <div className="import-symbol"><Icon name={media ? "film" : "upload"}/></div>
+            <div className="import-copy"><b>{uploadState === "uploading" ? "Uploading and checking your video…" : media ? media.input_path : selectedFileName && uploadError ? selectedFileName : "Drop a video here or browse files"}</b><span>{media ? `${formatBytes(media.size_bytes)} · Ready to transcribe` : "MP4, MOV, MKV, WebM, AVI, M4V · files stay on this machine"}</span></div>
+            {uploadState === "uploading" ? <span className="spinner" aria-label="Uploading"/> : <label className="button button-secondary browse-button" htmlFor="media-picker">Browse files</label>}
+            {media && <span className="ready-check"><Icon name="check"/></span>}
+          </div>
+          {uploadError && <p className="inline-error" role="alert">{uploadError}</p>}
+          {media && <div className="source-bar"><span className="source-dot"/><span>Source ready</span><code>{media.input_path}</code><span className="source-size">{formatBytes(media.size_bytes)}</span><button className="text-button" onClick={() => { setMedia(null); setSelectedFileName(""); setTranscription(null); setHighlights(null); setSelectedCandidate(null); setUploadError(""); setNotice("Choose another video to start a new session."); }}>Change video</button></div>}
+          {media && <div className="action-row"><button className="button button-primary" onClick={() => void runTranscription()} disabled={transcribing}>{transcribing ? <span className="spinner small"/> : <Icon name="wave"/>}{transcribing ? "Transcribing locally…" : transcription ? "Run transcription again" : "Transcribe video"}<span className="button-arrow">→</span></button><span className="action-hint">First transcription may download the selected Whisper model. It runs locally.</span></div>}
+          {transcriptError && <p className="inline-error" role="alert">{transcriptError}</p>}
+        </section>
+
+        <section className="section-block" id="transcript">
+          <div className="section-title"><div><span className="section-kicker">02 — TRANSCRIPT</span><h2>Transcript review</h2></div>{transcription && <span className="meta-chip">{transcription.language.toUpperCase()} <i/> {formatTime(transcription.duration)} <i/> {transcription.segments.length} segments</span>}</div>
+          {!transcription ? <div className="empty-panel"><span className="empty-icon"><Icon name="wave"/></span><div><b>Your transcript will appear here</b><p>Import a video and start transcription to see timestamped speech segments.</p></div>{transcribing && <span className="spinner"/>}</div> : transcription.segments.length === 0 ? <div className="empty-panel"><span className="empty-icon"><Icon name="wave"/></span><div><b>No speech segments found</b><p>The transcription completed without returning any transcript segments.</p></div></div> : <div className="transcript-panel"><div className="transcript-toolbar"><span><i className="live-dot"/> TRANSCRIPT</span><span>Review the words before selecting moments</span></div><div className="transcript-list">{transcription.segments.map((segment, index) => <div className="transcript-row" key={`${segment.start}-${index}`}><span className="timestamp">{formatTime(segment.start)}</span><p>{segment.text}</p>{segment.words?.length ? <span className="word-count">{segment.words.length} words</span> : null}</div>)}</div></div>}
+        </section>
+
+        <section className="section-block" id="highlights">
+          <div className="section-title"><div><span className="section-kicker">03 — DISCOVERY</span><h2>Moments worth a closer look</h2></div>{transcription && <button className="button button-secondary compact" onClick={() => void runHighlights()} disabled={analyzing}>{analyzing ? <span className="spinner small"/> : <Icon name="spark"/>}{analyzing ? "Finding moments…" : highlights ? "Analyze again" : "Find highlights"}</button>}</div>
+          <div className="heuristic-note"><span className="note-mark">i</span><span>Highlights use explainable transcript and timing signals. Scores help you compare moments; they are heuristic suggestions, not a quality guarantee.</span></div>
+          {highlightError && <p className="inline-error" role="alert">{highlightError}</p>}
+          {!highlights ? <div className="empty-panel slim"><span className="empty-icon"><Icon name="spark"/></span><div><b>Candidate moments will show here</b><p>Run highlight analysis after transcription. No video is sent to an external service.</p></div></div> : highlights.candidates.length === 0 ? <div className="empty-panel slim"><span className="empty-icon"><Icon name="spark"/></span><div><b>No candidates this time</b><p>Try another transcript with more speech, or review your transcript first.</p></div></div> : <><div className="candidate-heading"><div><b>{highlights.candidate_count} candidate moments</b><span>Ranked with <code>{highlights.scoring.algorithm}</code></span></div><span>Click a moment to select it for rendering</span></div><div className="candidate-grid">{highlights.candidates.map((candidate) => <HighlightCard key={candidate.id} candidate={candidate} selected={selectedCandidate?.id === candidate.id} onSelect={() => setSelectedCandidate(candidate)}/>)}</div>{highlights.scoring.unavailable_components.length > 0 && <p className="hint-text">Some signals are unavailable for this transcript length: {highlights.scoring.unavailable_components.join(", ").replaceAll("_", " ")}.</p>}</>}
+        </section>
+
+        <section className="section-block render-block" id="render">
+          <div className="section-title"><div><span className="section-kicker">04 — MAKE IT YOURS</span><h2>Render a vertical clip</h2></div><span className="section-aside">9:16 · 720 × 1280 · Local FFmpeg</span></div>
+          <div className="render-layout"><div className="render-preview"><div className="phone-frame"><div className="phone-screen"><span className="preview-label">9:16 PREVIEW</span><div className="preview-placeholder"><span className="preview-play"><Icon name="play"/></span><span>{selectedCandidate ? `${formatTime(selectedCandidate.start)} — ${formatTime(selectedCandidate.end)}` : "Select a highlight"}</span></div><div className="subtitle-sample">Your caption<br/><b>appears here.</b></div></div></div><div className="render-caption"><b>{selectedCandidate ? `Moment ${String(selectedCandidate.rank).padStart(2, "0")}` : "Choose a candidate"}</b><span>{selectedCandidate ? `${formatTime(selectedCandidate.start)} to ${formatTime(selectedCandidate.end)} · ${selectedCandidate.score.toFixed(1)} signal score` : "Pick a highlight above to preview its interval."}</span></div></div>
+            <div className="render-controls"><div className="control-label">SUBTITLE STYLE</div><div className="template-options">{(["clean", "bold", "highlight"] as const).map((template) => <button key={template} className={`template-option${subtitles.template_id === template ? " selected" : ""}`} onClick={() => setSubtitles((value) => ({ ...value, template_id: template }))} aria-pressed={subtitles.template_id === template}><span className={`template-swatch swatch-${template}`}>Aa</span><span><b>{template === "highlight" ? "Active word" : template[0].toUpperCase() + template.slice(1)}</b><small>{template === "clean" ? "Clean outline" : template === "bold" ? "Strong outline" : "Word timing"}</small></span>{subtitles.template_id === template && <Icon name="check"/>}</button>)}</div>
+              <label className="setting-toggle"><span><b>Caption background</b><small>Subtle backing behind subtitle text</small></span><input type="checkbox" checked={subtitles.background} onChange={(event) => setSubtitles((value) => ({ ...value, background: event.target.checked }))}/></label>
+              <button className="button button-primary render-button" onClick={() => void submitRender()} disabled={!media || !transcription || !selectedCandidate || rendering}>{rendering ? <span className="spinner small"/> : <Icon name="film"/>}{rendering ? "Submitting render…" : "Render selected moment"}<span className="button-arrow">→</span></button><p className="control-footnote">Processing is queued locally. Only one media-intensive job runs at a time.</p>
+            </div></div>
+        </section>
+
+        <section className="section-block quick-clip-block">
+          <div className="section-title"><div><span className="section-kicker">QUICK CUT</span><h2>Make a clip by time</h2></div><span className="section-aside">No transcript or subtitles required</span></div>
+          <div className="quick-clip-form"><label>Start time (seconds)<input type="number" min="0" step="0.1" value={quickStart} onChange={(event) => setQuickStart(event.target.value)} disabled={!media}/></label><label>Duration (1–90 seconds)<input type="number" min="1" max="90" step="1" value={quickDuration} onChange={(event) => setQuickDuration(event.target.value)} disabled={!media}/></label><button className="button button-secondary" onClick={() => void submitQuickClip()} disabled={!media || rendering}><Icon name="film"/> Queue quick clip</button></div>
+        </section>
+
+        <section className="section-block" id="jobs">
+          <div className="section-title"><div><span className="section-kicker">PROCESSING</span><h2>Recent jobs</h2></div>{activeJobIds.length > 0 && <span className="processing-count"><span className="live-dot"/>{activeJobIds.length} active</span>}</div>
+          {jobs.length === 0 ? <div className="empty-panel slim"><span className="empty-icon"><Icon name="clock"/></span><div><b>No render jobs yet</b><p>Queued renders and quick clips will appear here. Job history is kept for this browser session.</p></div></div> : <div className="job-list">{jobs.map((job) => <div className="job-row" key={job.job_id}><span className={`job-icon job-${job.status}`}><Icon name={job.status === "completed" ? "check" : job.status === "failed" ? "film" : "clock"}/></span><span className="job-copy"><b>{job.metadata?.template_id ? `Vertical render · ${String(job.metadata.template_id)} style` : "Vertical clip"}</b><small>{job.status === "processing" ? "Encoding with FFmpeg" : job.status === "queued" ? "Waiting for the local media worker" : job.status === "completed" ? job.output_filename : job.error ?? "Job failed"}</small>{jobErrors[job.job_id] && <small className="job-error">{jobErrors[job.job_id]}</small>}</span><StatusBadge status={job.status}/><span className="job-time">{new Date(job.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span></div>)}</div>}
+          <p className="hint-text">The API reports queued, processing, completed, or failed states and timestamps. It does not report percentage progress.</p>
+        </section>
+
+        <section className="section-block clips-block" id="clips">
+          <div className="section-title"><div><span className="section-kicker">YOUR OUTPUTS</span><h2>Rendered clips <span className="title-count">{clipsTotal}</span></h2></div><button className="text-button refresh-button" onClick={() => void refreshClips()}><Icon name="refresh"/> Refresh list</button></div>
+          {clipsError && <div className="inline-error" role="alert">{clipsError}<button className="text-button" onClick={() => void refreshClips()}>Try again</button></div>}
+          {!clipsError && clips.length === 0 ? <div className="empty-panel slim"><span className="empty-icon"><Icon name="film"/></span><div><b>Your finished clips will appear here</b><p>Completed outputs are stored locally and can be previewed or downloaded from this workspace.</p></div><button className="text-button" onClick={() => void refreshClips()}>Refresh</button></div> : <div className="clip-grid">{clips.map((clip) => <ClipCard key={clip.filename} clip={clip} previewError={!!previewErrors[clip.filename]} onPreviewError={() => setPreviewErrors((current) => ({ ...current, [clip.filename]: true }))}/>)}</div>}
+          {clips.length < clipsTotal && <div className="load-more-row"><button className="button button-secondary" onClick={() => void loadMoreClips()} disabled={loadingMoreClips}>{loadingMoreClips ? <span className="spinner small"/> : <Icon name="folder"/>}{loadingMoreClips ? "Loading clips…" : `Load more (${clipsTotal - clips.length} remaining)`}</button></div>}
+        </section>
+        <footer className="page-footer"><span><span className="footer-mark">C</span> CLIPFORGE AI</span><span>Free · Local · Yours</span><a href="#workspace">Back to top ↑</a></footer>
+      </main>
+    </div>
+  );
+}
+
+function ClipCard({ clip, previewError, onPreviewError }: { clip: Clip; previewError: boolean; onPreviewError: () => void }) {
+  return <article className="clip-card"><div className="clip-player"><video controls preload="metadata" src={api.previewUrl(clip.filename)} onError={onPreviewError} aria-label={`Preview ${clip.filename}`}/>{previewError && <div className="preview-fallback" role="status"><Icon name="film"/><span>Preview unavailable</span><small>The file may have been removed or is temporarily busy.</small></div>}<span className="clip-format">MP4</span></div><div className="clip-details"><b title={clip.filename}>{clip.filename}</b><span>{formatBytes(clip.size_bytes)} <i/> {new Date(clip.created_at).toLocaleDateString()}</span><div className="clip-actions"><a className="button button-secondary" href={api.downloadUrl(clip.filename)}><Icon name="download"/> Download</a><a className="clip-open" href={api.previewUrl(clip.filename)} target="_blank" rel="noreferrer">Open preview ↗</a></div></div></article>;
+}
