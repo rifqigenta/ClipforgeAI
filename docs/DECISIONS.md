@@ -54,6 +54,10 @@ Background clip rendering uses one standard-library worker with two additional a
 
 For the approved MVP scope, do not add Redis, Kafka, Celery, paid APIs, or similar services. Prefer simple local coordination and bounded work.
 
+### Keep the Telegram integration optional and separate
+
+The Telegram integration runs as an explicitly started long-polling process and calls the existing loopback FastAPI routes. It does not participate in API startup or create another job system. The small set of Bot API calls uses the Python standard library, avoiding an additional runtime dependency for users who do not run the bot. Chat access is restricted by an explicit ID allowlist. Telegram is an external intermediary for user-sent media, so the bot is opt-in and the transfer is documented.
+
 ## Known gaps (not decisions to preserve)
 
 - Jobs and media-intensive work are bounded within one process. Jobs still lack cancellation and progress reporting, and multiple application processes would each have their own limits.

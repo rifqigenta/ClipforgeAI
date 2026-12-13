@@ -6,7 +6,7 @@ This roadmap is planned work, not a description of current functionality. It ref
 
 - [x] Add the inspected `faster-whisper==1.2.1` dependency pin.
 - [x] Document Python, FFmpeg/FFprobe, model caching/download, startup, and storage behavior.
-- [ ] Verify a clean installation in an isolated Python 3.12 environment.
+- [x] Verify a clean installation in an isolated Python 3.12 environment.
 - Keep inference local and dependencies minimal.
 
 ## 2. Safer media operations
@@ -45,6 +45,17 @@ This roadmap is planned work, not a description of current functionality. It ref
 - [x] Cover transcript highlight scoring, validation, ranking, deduplication, and API integration with synthetic data.
 - [x] Cover subtitle timing/templates, FFmpeg command construction, and queued render integration with synthetic data and mocks.
 - Add structured logs and concise local API usage documentation.
+
+## Batch 10 — Telegram Bot
+
+- [x] Add an optional, separately executable bot with explicit token and authorized chat ID configuration.
+- [x] Reuse the local media upload, transcription, highlight, render-job, job-status, and clip-list APIs.
+- [x] Validate supported uploads and Telegram's hosted file-download limit; sanitize API failures and avoid exposing local paths or credentials.
+- [x] Document setup, commands, local-only backend configuration, and Telegram media privacy implications; add mocked bot tests.
+
+## Batch 11 — Production Readiness
+
+Planned work; scope is not specified in this roadmap yet.
 
 ## Constraints
 

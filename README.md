@@ -1,6 +1,6 @@
 # ClipForge AI
 
-ClipForge AI is an early-stage, local-first video clipping project. The tracked implementation contains a FastAPI backend and a TypeScript React dashboard for importing local video, reviewing transcripts and heuristic highlight candidates, and rendering clips. A Telegram bot is not implemented.
+ClipForge AI is an early-stage, local-first video clipping project. The tracked implementation contains a FastAPI backend, a TypeScript React dashboard, and an optional separately run Telegram bot for importing small videos and submitting local work.
 
 The intended deployment is a free, local Windows workflow that can run on a CPU-only machine with about 8 GB RAM. Transcription currently uses Faster Whisper on CPU; FFmpeg handles video rendering.
 
@@ -125,6 +125,24 @@ npm run dev
 Open `http://127.0.0.1:5173`. In another terminal, start the backend using the Python setup above. Vite forwards `/api` requests to `http://127.0.0.1:8000`; set `CLIPFORGE_API_TARGET` in `frontend/.env` if the backend listens on another local address. `VITE_API_BASE_URL` defaults to `/api` and controls the frontend API prefix. For a local production preview, run `npm run build` and then `npm run preview`; the preview server uses the same local API proxy.
 
 The workflow is: select a supported video (MP4, MOV, MKV, WebM, AVI, or M4V), wait for upload and FFprobe validation, transcribe locally, review timestamped transcript segments, analyze and select heuristic highlight candidates, and queue either a subtitle-burned vertical render or a quick clip. Recent job states are polled from the in-memory backend API; the API does not provide percentage progress and loses job history when it restarts. Completed managed clips can be previewed and downloaded in the dashboard. Run `npm run test` for the frontend contract/component tests, `npm run build` for a production build, and `npm audit` to check the locked frontend packages.
+
+## Optional Telegram bot
+
+The Telegram bot is a separate long-polling process. It does not start with FastAPI, load Whisper during startup, or add a Python package dependency. It calls the existing local `/health`, `/media`, transcription, highlight, render-job, job-status, and clip-list APIs. The API and frontend continue to work normally when Telegram is not configured.
+
+Create the bot with Telegram's BotFather, copy `backend/.env.example` to `backend/.env`, then set `CLIPFORGE_TELEGRAM_BOT_TOKEN` and a comma-separated `CLIPFORGE_TELEGRAM_ALLOWED_CHAT_IDS`. Find a chat ID using a trusted Telegram bot or update inspection, then allow only the intended private chat IDs. The bot ignores messages from every other chat. Do not commit the `.env` file or share its token. The backend address defaults to `http://127.0.0.1:8000`; `CLIPFORGE_API_BASE_URL` accepts loopback addresses only.
+
+With the backend virtual environment active, from the `backend` directory run:
+
+```powershell
+Copy-Item .env.example .env
+# Edit .env with the bot token and authorized chat IDs.
+python -m app.telegram_bot
+```
+
+Supported commands are `/start` and `/help`, `/status`, `/clips`, and `/job <job_id>`. Send an MP4, MOV, MKV, WebM, AVI, or M4V video to upload it into the backend workspace, transcribe it locally, and review up to five heuristic highlight suggestions. Selecting a suggestion queues the existing vertical subtitle render job; check the returned job ID with `/job`. Completed clips remain in local storage and are previewed/downloaded from the dashboard. The bot does not return clip files through Telegram.
+
+Telegram's hosted Bot API currently limits bot file downloads to 20 MB, so larger uploads are rejected before download; the existing backend upload cap can be lower and remains authoritative. Media sent to this bot passes through Telegram before reaching the local API. Use Telegram only if that transfer matches your privacy needs; the bot then forwards the selected bytes to the configured loopback ClipForge API. API and Telegram failures are sanitized in chat responses, and the bot logs do not include the token. A disconnected backend, unavailable FFmpeg/FFprobe, invalid token, or missing authorized chat list prevents the bot workflow; none of these conditions prevents starting the FastAPI application itself.
 
 `POST /media` accepts video bytes as `application/octet-stream` and the percent-encoded original filename in `X-Filename`. It streams at most `CLIPFORGE_MAX_UPLOAD_SIZE_MB` MiB (default 1024; accepted configuration 1–8192), rejects unsupported or unreadable videos and filename paths, avoids overwriting an existing workspace file, and returns `{ "input_path": "relative-name.mp4", "size_bytes": 123 }`. No upload dependency or multipart parser is required.
 
