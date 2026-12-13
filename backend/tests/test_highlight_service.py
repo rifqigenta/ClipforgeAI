@@ -364,7 +364,7 @@ class HighlightRouteTests(unittest.TestCase):
         self.assertEqual(boolean_candidate_count.status_code, 422)
         self.assertEqual(missing_duration.status_code, 422)
 
-    def _send_raw_asgi(self, chunks, content_length=None):
+    def _send_raw_asgi(self, chunks, content_length=None, path="/video/highlights"):
         messages = []
         receive_count = 0
         headers = [(b"content-type", b"application/json")]
@@ -384,8 +384,8 @@ class HighlightRouteTests(unittest.TestCase):
 
         scope = {
             "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
-            "method": "POST", "scheme": "http", "path": "/video/highlights",
-            "raw_path": b"/video/highlights", "query_string": b"",
+            "method": "POST", "scheme": "http", "path": path,
+            "raw_path": path.encode("ascii"), "query_string": b"",
             "headers": headers, "server": ("test", 80), "client": ("test", 1234),
         }
         asyncio.run(main.app(scope, receive, send))
@@ -396,6 +396,16 @@ class HighlightRouteTests(unittest.TestCase):
         messages, received = self._send_raw_asgi([], MAX_HIGHLIGHT_REQUEST_BODY_BYTES + 1)
         self.assertEqual(messages[0]["status"], 413)
         self.assertEqual(received, 0)
+
+    def test_small_json_routes_have_a_separate_one_mib_body_limit(self):
+        from app.request_body_limits import MAX_SMALL_API_REQUEST_BODY_BYTES
+        for path in ("/video/transcribe", "/video/clip", "/jobs/clips"):
+            with self.subTest(path=path):
+                messages, received = self._send_raw_asgi(
+                    [], MAX_SMALL_API_REQUEST_BODY_BYTES + 1, path=path,
+                )
+                self.assertEqual(messages[0]["status"], 413)
+                self.assertEqual(received, 0)
 
     def test_chunked_oversized_body_without_content_length_is_rejected(self):
         from app.request_body_limits import MAX_HIGHLIGHT_REQUEST_BODY_BYTES

@@ -78,6 +78,22 @@ class JobManagerTests(unittest.TestCase):
         self.assertNotIn("private", str(failed))
         self.assertNotIn("output_filename", failed)
         self.assertIsNotNone(failed["started_at"])
+
+    def test_failed_job_log_records_event_without_exception_details(self):
+        private_path = r"C:\private\input.mp4"
+
+        def fail():
+            raise RuntimeError(f"failed while processing {private_path}")
+
+        with self.assertLogs("app.services.job_manager", level="ERROR") as captured:
+            submitted = self.manager.submit(fail)
+            failed = wait_for_status(self.manager, submitted["job_id"], {"failed"})
+
+        self.assertEqual(failed["error"], "Job failed.")
+        log_text = "\n".join(captured.output)
+        self.assertIn("event=background_job_failed", log_text)
+        self.assertIn("error_type=RuntimeError", log_text)
+        self.assertNotIn(private_path, log_text)
         self.assertIsNotNone(failed["completed_at"])
 
     def test_unknown_job_returns_none(self):

@@ -77,7 +77,7 @@ class ApplicationStartupTests(unittest.IsolatedAsyncioTestCase):
                 async with main.app.router.lifespan_context(main.app):
                     check.assert_called_once_with()
 
-        self.assertIn("Media tools unavailable", captured.output[0])
+        self.assertIn("event=media_tools_unavailable", captured.output[0])
         self.assertIn("PATH", captured.output[0])
 
     def test_importing_app_does_not_initialize_whisper(self):

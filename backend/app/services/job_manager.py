@@ -2,6 +2,7 @@ from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
 import math
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -16,6 +17,7 @@ DEFAULT_QUEUE_CAPACITY = 2
 DEFAULT_JOB_HISTORY = 1000
 DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 10.0
 JOB_STATES = {"queued", "processing", "completed", "failed"}
+logger = logging.getLogger(__name__)
 
 
 class JobQueueFull(Exception):
@@ -233,7 +235,12 @@ class InProcessJobManager:
                         if not isinstance(output_filename, str) or not output_filename:
                             raise RuntimeError("Job did not produce an output filename.")
                         output_filename = Path(output_filename).name
-                    except Exception:
+                    except Exception as error:
+                        logger.error(
+                            "event=background_job_failed job_id=%s error_type=%s",
+                            job_id,
+                            type(error).__name__,
+                        )
                         with self._lock:
                             record = self._jobs.get(job_id)
                             if record is not None and record.status == "processing":

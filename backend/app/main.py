@@ -145,10 +145,11 @@ from app.services.media_paths import (
 from app.request_body_limits import (
     HIGHLIGHT_ANALYSIS_CONCURRENCY,
     MAX_HIGHLIGHT_REQUEST_BODY_BYTES,
+    MAX_SMALL_API_REQUEST_BODY_BYTES,
     HighlightRequestBodyLimitMiddleware,
 )
 from app.services.resource_limiter import MediaResourceLimiter, media_resource_limiter
-from app.services.transcription_service import transcribe_audio
+from app.services.transcription_service import transcribe_audio, validate_transcription_config
 from app.services.video_service import create_clip, get_video_duration, get_video_info, has_video_stream
 
 logger = logging.getLogger(__name__)
@@ -191,23 +192,33 @@ class _LeasedStreamingResponse(StreamingResponse):
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    try:
+        cpu_threads = validate_transcription_config()
+    except RuntimeError as error:
+        logger.error("event=whisper_configuration_invalid reason=%s", error)
+        raise
+    logger.info(
+        "event=whisper_configuration_validated model_source=%s cpu_threads=%d",
+        "environment" if os.getenv("WHISPER_MODEL") else "default",
+        cpu_threads,
+    )
     job_manager = InProcessJobManager()
     job_manager.start()
     app.state.clip_job_manager = job_manager
     try:
         try:
             versions = check_media_tools()
-            logger.info("Media tools available: %s", "; ".join(versions.values()))
+            logger.info("event=media_tools_available versions=%r", versions)
         except RuntimeError as error:
-            logger.warning("Media tools unavailable: %s", error)
+            logger.warning("event=media_tools_unavailable reason=%s", error)
 
         retention_days = clip_output_store.configured_retention_days()
         if retention_days is not None:
             try:
                 removed = clip_output_store.cleanup(retention_days)
-                logger.info("Clip retention cleanup removed %s old clips.", removed)
+                logger.info("event=clip_retention_cleanup removed=%d", removed)
             except ClipStorageUnavailable:
-                logger.warning("Clip retention cleanup could not access clip storage.")
+                logger.warning("event=clip_retention_cleanup_failed error_type=ClipStorageUnavailable")
 
         yield
     finally:
@@ -221,8 +232,16 @@ app.add_middleware(
     HighlightRequestBodyLimitMiddleware,
     max_bytes=MAX_HIGHLIGHT_REQUEST_BODY_BYTES,
     limiter=highlight_analysis_limiter,
-    paths=("/video/highlights", "/video/subtitles", "/jobs/renders"),
+    paths=(
+        "/video/highlights", "/video/subtitles", "/jobs/renders",
+        "/video/transcribe", "/video/clip", "/jobs/clips",
+    ),
     limiter_paths=("/video/highlights", "/video/subtitles", "/jobs/renders"),
+    path_limits={
+        "/video/transcribe": MAX_SMALL_API_REQUEST_BODY_BYTES,
+        "/video/clip": MAX_SMALL_API_REQUEST_BODY_BYTES,
+        "/jobs/clips": MAX_SMALL_API_REQUEST_BODY_BYTES,
+    },
 )
 
 
@@ -665,7 +684,7 @@ def cleanup_generated_clips():
 #         raise HTTPException(500, str(e))
 
 class TranscribeRequest(PathRequest):
-    hotwords: str | None = None
+    hotwords: str | None = Field(default=None, max_length=500)
 
 
 @app.post("/video/transcribe")
@@ -677,7 +696,7 @@ def video_transcribe(req: TranscribeRequest):
         try:
             return transcribe_audio(str(media_path), hotwords=req.hotwords)
         except Exception as error:
-            logger.exception("Transcription error")
+            logger.error("event=transcription_failed error_type=%s", type(error).__name__)
             raise HTTPException(500, "Transcription failed.") from error
 
 

@@ -8,6 +8,7 @@ from app.services.resource_limiter import MediaResourceLimiter
 
 
 MAX_HIGHLIGHT_REQUEST_BODY_BYTES = 32 * 1024 * 1024
+MAX_SMALL_API_REQUEST_BODY_BYTES = 1 * 1024 * 1024
 HIGHLIGHT_ANALYSIS_CONCURRENCY = 1
 
 
@@ -21,6 +22,7 @@ class HighlightRequestBodyLimitMiddleware:
         limiter: MediaResourceLimiter | None = None,
         paths: tuple[str, ...] = ("/video/highlights",),
         limiter_paths: tuple[str, ...] = ("/video/highlights",),
+        path_limits: dict[str, int] | None = None,
     ) -> None:
         if max_bytes < 1:
             raise ValueError("Request-body limit must be positive.")
@@ -29,6 +31,9 @@ class HighlightRequestBodyLimitMiddleware:
         self.limiter = limiter or MediaResourceLimiter(HIGHLIGHT_ANALYSIS_CONCURRENCY)
         self.paths = frozenset(paths)
         self.limiter_paths = frozenset(limiter_paths)
+        self.path_limits = dict(path_limits or {})
+        if any(path not in self.paths or limit < 1 for path, limit in self.path_limits.items()):
+            raise ValueError("Path-specific request limits must target a configured path and be positive.")
 
     async def __call__(self, scope: dict, receive: Callable, send: Callable) -> None:
         if (
@@ -55,12 +60,14 @@ class HighlightRequestBodyLimitMiddleware:
             await self._receive_and_dispatch(scope, receive, send)
 
     async def _receive_and_dispatch(self, scope: dict, receive: Callable, send: Callable) -> None:
+        path = scope.get("path")
+        max_bytes = self.path_limits.get(path, self.max_bytes)
         detail = (
             "Highlight request body is too large."
-            if scope.get("path") == "/video/highlights"
+            if path == "/video/highlights"
             else "Request body is too large."
         )
-        if self._declared_length_exceeds_limit(scope.get("headers", [])):
+        if self._declared_length_exceeds_limit(scope.get("headers", []), max_bytes):
             await self._reject(send, 413, detail)
             return
 
@@ -73,7 +80,7 @@ class HighlightRequestBodyLimitMiddleware:
                 continue
 
             chunk = message.get("body", b"")
-            if len(body) + len(chunk) > self.max_bytes:
+            if len(body) + len(chunk) > max_bytes:
                 await self._reject(send, 413, detail)
                 return
             body.extend(chunk)
@@ -97,8 +104,12 @@ class HighlightRequestBodyLimitMiddleware:
 
         await self.app(scope, replay_receive, send)
 
-    def _declared_length_exceeds_limit(self, headers: list[tuple[bytes, bytes]]) -> bool:
-        limit = str(self.max_bytes).encode("ascii")
+    def _declared_length_exceeds_limit(
+        self,
+        headers: list[tuple[bytes, bytes]],
+        max_bytes: int | None = None,
+    ) -> bool:
+        limit = str(self.max_bytes if max_bytes is None else max_bytes).encode("ascii")
         for name, value in headers:
             if name.lower() != b"content-length":
                 continue

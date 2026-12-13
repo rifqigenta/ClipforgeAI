@@ -20,7 +20,7 @@ This roadmap is planned work, not a description of current functionality. It ref
 
 ## 3. Resource controls for the target machine
 
-- Make model size and CPU thread count configurable with conservative defaults.
+- [x] Make model size and CPU thread count configurable with conservative defaults.
 - [x] Bound simultaneous transcription and rendering work within one application process.
 - Measure memory use and runtime on the target 8 GB CPU-only Windows machine before tuning defaults.
 
@@ -55,7 +55,10 @@ This roadmap is planned work, not a description of current functionality. It ref
 
 ## Batch 11 — Production Readiness
 
-Planned work; scope is not specified in this roadmap yet.
+- [x] Bound request bodies for small JSON API routes and constrain transcription hotwords.
+- [x] Configure conservative Whisper CPU-thread defaults with a validated override.
+- [x] Add structured, sanitized operational logs for model startup, API startup, and background failures.
+- [x] Complete backend/frontend tests, dependency checks, startup/import checks, and final repository hygiene review.
 
 ## Constraints
 

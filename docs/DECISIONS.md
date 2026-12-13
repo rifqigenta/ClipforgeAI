@@ -22,7 +22,7 @@ The existing service invokes local FFmpeg/FFprobe and Faster Whisper CPU inferen
 
 ### Use CPU `int8` Faster Whisper with lazy initialization
 
-The current model setup uses CPU, `int8`, defaults to the `small` model, and creates the model on first transcription. A lock prevents concurrent model initialization. Retain this simple baseline while adding explicit resource controls based on target-machine measurements.
+The model uses CPU and `int8`, defaults to `small`, and initializes on first transcription. A lock prevents duplicate initialization. CPU threads default to at most four and no more than the detected logical CPU count; `WHISPER_CPU_THREADS` allows a validated 1–32 override. Keep the bounded default until representative target-machine measurements justify tuning it.
 
 ### Keep rendered clips as local files
 
