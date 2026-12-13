@@ -31,7 +31,7 @@ This roadmap is planned work, not a description of current functionality. It ref
 
 ## 5. Transcript-based clip selection and captions
 
-- Propose candidate clip intervals from transcript segments.
+- [x] Analyze transcript segments and return ranked, explainable candidate clip intervals.
 - Allow users to review and edit boundaries and captions before rendering.
 - Consider subject-aware vertical reframing after the basic crop workflow is usable.
 
@@ -39,6 +39,7 @@ This roadmap is planned work, not a description of current functionality. It ref
 
 - Add focused coverage for request validation, subprocess failures, transcription response shape, and output lifecycle.
 - [x] Cover generated output listing, range streaming, download, deletion, retention, and active-file protection with mocked/temp-file tests.
+- [x] Cover transcript highlight scoring, validation, ranking, deduplication, and API integration with synthetic data.
 - Add structured logs and concise local API usage documentation.
 
 ## Constraints

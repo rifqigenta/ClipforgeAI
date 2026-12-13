@@ -94,9 +94,10 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.responses import Response, StreamingResponse
 
 from app.services.clip_storage import (
@@ -113,13 +114,24 @@ from app.services.job_manager import (
     JobManagerStopped,
     JobQueueFull,
 )
+from app.services.highlight_service import (
+    MAX_TRANSCRIPT_SEGMENTS,
+    HighlightConfig,
+    TranscriptValidationError,
+    analyze_transcript,
+)
 from app.services.runtime_checks import check_media_tools
 from app.services.media_paths import (
     MediaFileNotFound,
     MediaPathOutsideWorkspace,
     resolve_media_path,
 )
-from app.services.resource_limiter import media_resource_limiter
+from app.request_body_limits import (
+    HIGHLIGHT_ANALYSIS_CONCURRENCY,
+    MAX_HIGHLIGHT_REQUEST_BODY_BYTES,
+    HighlightRequestBodyLimitMiddleware,
+)
+from app.services.resource_limiter import MediaResourceLimiter, media_resource_limiter
 from app.services.transcription_service import transcribe_audio
 from app.services.video_service import create_clip, get_video_duration, get_video_info
 
@@ -168,6 +180,12 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Clipper AI", version="0.1.0", lifespan=lifespan)
+highlight_analysis_limiter = MediaResourceLimiter(HIGHLIGHT_ANALYSIS_CONCURRENCY)
+app.add_middleware(
+    HighlightRequestBodyLimitMiddleware,
+    max_bytes=MAX_HIGHLIGHT_REQUEST_BODY_BYTES,
+    limiter=highlight_analysis_limiter,
+)
 
 
 class PathRequest(BaseModel):
@@ -178,6 +196,31 @@ class ClipRequest(PathRequest):
     start: float = Field(ge=0, allow_inf_nan=False)
     duration: float = Field(gt=0, le=90, allow_inf_nan=False)
     vertical: bool = True
+
+
+class HighlightAnalysisRequest(BaseModel):
+    duration: float = Field(gt=0, allow_inf_nan=False)
+    segments: list[Any] = Field(max_length=MAX_TRANSCRIPT_SEGMENTS)
+    min_clip_duration: float = Field(default=10.0, gt=0, allow_inf_nan=False)
+    target_clip_duration: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+    max_clip_duration: float = Field(default=60.0, gt=0, le=90, allow_inf_nan=False)
+    max_candidates: int = Field(default=5, ge=1, le=20)
+    max_overlap_ratio: float = Field(default=0.55, ge=0, lt=1, allow_inf_nan=False)
+
+    @field_validator(
+        "duration",
+        "min_clip_duration",
+        "target_clip_duration",
+        "max_clip_duration",
+        "max_candidates",
+        "max_overlap_ratio",
+        mode="before",
+    )
+    @classmethod
+    def reject_boolean_settings(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("Boolean values are not valid highlight settings.")
+        return value
 
 
 def _resolve_input(path: str) -> Path:
@@ -458,3 +501,22 @@ def video_transcribe(req: TranscribeRequest):
         except Exception as error:
             logger.exception("Transcription error")
             raise HTTPException(500, "Transcription failed.") from error
+
+
+@app.post("/video/highlights")
+def video_highlights(req: HighlightAnalysisRequest):
+    """Rank explainable clip windows from an existing transcription response."""
+    try:
+        config = HighlightConfig(
+            min_duration=req.min_clip_duration,
+            target_duration=req.target_clip_duration,
+            max_duration=req.max_clip_duration,
+            max_candidates=req.max_candidates,
+            max_overlap_ratio=req.max_overlap_ratio,
+        )
+        return analyze_transcript(
+            {"duration": req.duration, "segments": req.segments},
+            config=config,
+        )
+    except TranscriptValidationError as error:
+        raise HTTPException(422, str(error)) from error

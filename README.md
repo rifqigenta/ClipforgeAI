@@ -1,6 +1,6 @@
 # ClipForge AI
 
-ClipForge AI is an early-stage, local-first video clipping project. The tracked implementation currently contains a FastAPI backend for video metadata, clip rendering, and speech transcription. A frontend, bot, automatic highlight discovery, and the rest of an end-to-end MVP are not implemented in the tracked repository.
+ClipForge AI is an early-stage, local-first video clipping project. The tracked implementation currently contains a FastAPI backend for video metadata, clip rendering, speech transcription, and transcript-based highlight candidate ranking. A frontend, bot, and the rest of an end-to-end MVP are not implemented in the tracked repository.
 
 The intended deployment is a free, local Windows workflow that can run on a CPU-only machine with about 8 GB RAM. Transcription currently uses Faster Whisper on CPU; FFmpeg handles video rendering.
 
@@ -10,6 +10,7 @@ The intended deployment is a free, local Windows workflow that can run on a CPU-
 - `GET /video/info?path=<local-path>` reads container format metadata with `ffprobe`.
 - `POST /video/clip` creates a clip from a local file; vertical 720×1280 output is enabled by default.
 - `POST /video/transcribe` returns language, duration, transcript segments, and word timestamps.
+- `POST /video/highlights` analyzes an existing transcription and returns ranked, explainable clip candidates.
 - `POST /jobs/clips` submits a validated clip-rendering job and returns HTTP 202 with its job ID.
 - `GET /jobs/{job_id}` returns the in-memory job status, timestamps, and completed output filename or a sanitized failure message.
 - `GET /clips` lists generated clips with safe metadata and pagination.
@@ -44,7 +45,7 @@ $env:CLIPFORGE_MEDIA_DIR = 'D:\ClipForge\media'
 
 API requests may use a path relative to that workspace or an absolute path inside it. Paths that resolve outside the workspace, including traversal paths and external symlinks, are rejected. The API creates the default workspace when resolving an input.
 
-Background clip jobs use one processing worker and allow up to two additional admitted jobs (active plus waiting capacity is three). Admission is reserved before FFprobe validation, so a full queue returns HTTP 429 without probing the submitted file. A single shared process-local media permit serializes background clipping, synchronous clipping, and transcription to limit CPU/RAM pressure. Job state and history are held in memory and are lost when the API restarts. During shutdown, queued jobs are marked failed and the application waits up to 10 seconds by default. If active work exceeds that deadline, shutdown returns with its status still `processing`; its daemon worker may finish later, and the manager rejects further submissions once shutdown starts. The wait is configurable through the job manager constructor.
+Background clip jobs use one processing worker and allow up to two additional admitted jobs (active plus waiting capacity is three). Admission is reserved before FFprobe validation, so a full queue returns HTTP 429 without probing the submitted file. A single shared process-local media permit serializes background clipping, synchronous clipping, and transcription to limit CPU/RAM pressure. Highlight analysis has a separate single-request permit and a 32 MiB request-body cap; a busy analysis request returns HTTP 429. Job state and history are held in memory and are lost when the API restarts. During shutdown, queued jobs are marked failed and the application waits up to 10 seconds by default. If active work exceeds that deadline, shutdown returns with its status still `processing`; its daemon worker may finish later, and the manager rejects further submissions once shutdown starts. The wait is configurable through the job manager constructor.
 
 ## Generated clip outputs
 
@@ -61,6 +62,10 @@ Preview and download stream completed files and support a single HTTP byte range
 Retention is disabled by default to protect deliverables. Set `CLIPFORGE_CLIP_RETENTION_DAYS` to an integer from 1 through 36,500 to enable cleanup of owned clips whose modification time is older than that many days. With retention enabled, cleanup runs at startup and can be requested with `POST /clips/cleanup`. The endpoint uses the same configured policy; it does not accept a client-supplied age. Cleanup skips active writers/readers and never removes partial encoder files or files without a valid ownership sidecar. A zero, negative, invalid, or out-of-range setting disables cleanup. Output listing and lifecycle coordination are process-local; use a single backend process for consistent application-managed operations.
 
 The store uses no-follow directory-relative operations on POSIX systems where Python exposes them, including safe relative opens and unlinking. Windows does not expose equivalent portable directory-handle operations through this implementation; path checks and file-identity comparisons reduce risk but cannot eliminate races. FFmpeg itself receives a filesystem path on every platform. Concurrent external replacement or mutation of the output directory or its entries is unsupported; keep the output directory writable only by the local ClipForge user/process. This is not protection against a malicious process running as that same user.
+
+## Highlight detection
+
+`POST /video/highlights` accepts the `duration` and `segments` fields from a `/video/transcribe` response; transcription is a separate step, and this route does not load Whisper. A 32 MiB ASGI body cap is enforced while receiving request chunks, before JSON parsing; it leaves headroom for UTF-8 JSON around the service's 2,000,000-character transcript limit. Oversized requests return HTTP 413 even without `Content-Length`. The route returns up to 20 ranked time windows with start, end, duration, a 0–100 score, component scores, reasons, scoring algorithm/version and weights, and a bounded transcript excerpt. The deterministic ranker uses normalized question/exclamation punctuation, whether a question-marked segment is followed by another segment within eight seconds, transcript-relative lexical novelty and diversity, speaking-rate changes, and segment density. Full-width punctuation is normalized, and unspaced CJK runs use overlapping character bigrams as an approximate tokenization. Lexical novelty is neutral and marked unavailable for fewer than five valid segments or fewer than 30 tokens. The exposed v2 weights apply to components rounded to four decimals, then scale the weighted sum to 100 and round to two decimals. These are observable text/timing heuristics: the transcript schema does not establish speaker identity, actual dialogue, semantic response, or objective interest. Defaults target 30-second clips with a 10–60 second configured range; candidates never exceed the source duration or 90 seconds. For recordings shorter than the configured minimum, the available source duration is returned. Invalid individual segments are skipped with warning counts; invalid transcript envelopes and inconsistent duration settings return HTTP 422.
 
 ## Setup and run
 
@@ -95,7 +100,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 The server is local-only with this host setting. Interactive API documentation is available at `http://127.0.0.1:8000/docs` while it is running.
 
-The default transcription model is `small`, runs on CPU with `int8`, and defaults to Indonesian. The first transcription may fetch model files. `WHISPER_MODEL` can select a Faster Whisper model name supported by the installed package. A shared process-local permit serializes background clipping, synchronous clipping, and transcription; synchronous clip and transcription requests return HTTP 429 when the permit is busy, while background clip jobs wait for it. This limits simultaneous media processing within one application process.
+The default transcription model is `small`, runs on CPU with `int8`, and defaults to Indonesian. The first transcription may fetch model files. `WHISPER_MODEL` can select a Faster Whisper model name supported by the installed package. A shared process-local permit serializes background clipping, synchronous clipping, and transcription; synchronous clip and transcription requests return HTTP 429 when the permit is busy, while background clip jobs wait for it. Highlight analysis uses a separate one-request permit. These limits apply within one application process.
 
 ## Request examples
 
