@@ -32,6 +32,9 @@ This roadmap is planned work, not a description of current functionality. It ref
 ## 5. Transcript-based clip selection and captions
 
 - [x] Analyze transcript segments and return ranked, explainable candidate clip intervals.
+- [x] Generate bounded SRT and structured subtitle cues from word timestamps, with segment-timing fallback.
+- [x] Provide clean, bold, and active-word-highlight subtitle templates with validated appearance settings.
+- [x] Queue local 9:16 subtitle-burned renders through the existing jobs, media-limiter, and managed-output path.
 - Allow users to review and edit boundaries and captions before rendering.
 - Consider subject-aware vertical reframing after the basic crop workflow is usable.
 
@@ -40,6 +43,7 @@ This roadmap is planned work, not a description of current functionality. It ref
 - Add focused coverage for request validation, subprocess failures, transcription response shape, and output lifecycle.
 - [x] Cover generated output listing, range streaming, download, deletion, retention, and active-file protection with mocked/temp-file tests.
 - [x] Cover transcript highlight scoring, validation, ranking, deduplication, and API integration with synthetic data.
+- [x] Cover subtitle timing/templates, FFmpeg command construction, and queued render integration with synthetic data and mocks.
 - Add structured logs and concise local API usage documentation.
 
 ## Constraints

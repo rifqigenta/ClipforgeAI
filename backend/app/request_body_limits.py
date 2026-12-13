@@ -19,63 +19,83 @@ class HighlightRequestBodyLimitMiddleware:
         app: Callable[..., Any],
         max_bytes: int = MAX_HIGHLIGHT_REQUEST_BODY_BYTES,
         limiter: MediaResourceLimiter | None = None,
+        paths: tuple[str, ...] = ("/video/highlights",),
+        limiter_paths: tuple[str, ...] = ("/video/highlights",),
     ) -> None:
         if max_bytes < 1:
             raise ValueError("Request-body limit must be positive.")
         self.app = app
         self.max_bytes = max_bytes
         self.limiter = limiter or MediaResourceLimiter(HIGHLIGHT_ANALYSIS_CONCURRENCY)
+        self.paths = frozenset(paths)
+        self.limiter_paths = frozenset(limiter_paths)
 
     async def __call__(self, scope: dict, receive: Callable, send: Callable) -> None:
         if (
             scope.get("type") != "http"
             or scope.get("method") != "POST"
-            or scope.get("path") != "/video/highlights"
+            or scope.get("path") not in self.paths
         ):
             await self.app(scope, receive, send)
             return
 
+        if scope.get("path") not in self.limiter_paths:
+            await self._receive_and_dispatch(scope, receive, send)
+            return
+
         with self.limiter.try_acquire() as acquired:
             if not acquired:
-                await self._reject(send, 429, "Highlight analysis is busy. Try again shortly.")
+                detail = (
+                    "Highlight analysis is busy. Try again shortly."
+                    if scope.get("path") == "/video/highlights"
+                    else "Subtitle or render request processing is busy. Try again shortly."
+                )
+                await self._reject(send, 429, detail)
                 return
+            await self._receive_and_dispatch(scope, receive, send)
 
-            if self._declared_length_exceeds_limit(scope.get("headers", [])):
-                await self._reject(send, 413, "Highlight request body is too large.")
+    async def _receive_and_dispatch(self, scope: dict, receive: Callable, send: Callable) -> None:
+        detail = (
+            "Highlight request body is too large."
+            if scope.get("path") == "/video/highlights"
+            else "Request body is too large."
+        )
+        if self._declared_length_exceeds_limit(scope.get("headers", [])):
+            await self._reject(send, 413, detail)
+            return
+
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
                 return
+            if message["type"] != "http.request":
+                continue
 
-            body = bytearray()
-            while True:
-                message = await receive()
-                if message["type"] == "http.disconnect":
-                    return
-                if message["type"] != "http.request":
-                    continue
+            chunk = message.get("body", b"")
+            if len(body) + len(chunk) > self.max_bytes:
+                await self._reject(send, 413, detail)
+                return
+            body.extend(chunk)
+            if not message.get("more_body", False):
+                break
 
-                chunk = message.get("body", b"")
-                if len(body) + len(chunk) > self.max_bytes:
-                    await self._reject(send, 413, "Highlight request body is too large.")
-                    return
-                body.extend(chunk)
-                if not message.get("more_body", False):
-                    break
+        buffered_body = bytes(body)
+        body.clear()
+        replayed = False
 
-            buffered_body = bytes(body)
-            body.clear()
-            replayed = False
+        async def replay_receive():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {
+                    "type": "http.request",
+                    "body": buffered_body,
+                    "more_body": False,
+                }
+            return await receive()
 
-            async def replay_receive():
-                nonlocal replayed
-                if not replayed:
-                    replayed = True
-                    return {
-                        "type": "http.request",
-                        "body": buffered_body,
-                        "more_body": False,
-                    }
-                return await receive()
-
-            await self.app(scope, replay_receive, send)
+        await self.app(scope, replay_receive, send)
 
     def _declared_length_exceeds_limit(self, headers: list[tuple[bytes, bytes]]) -> bool:
         limit = str(self.max_bytes).encode("ascii")

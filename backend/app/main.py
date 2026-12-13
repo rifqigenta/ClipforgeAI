@@ -94,7 +94,7 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
@@ -119,6 +119,18 @@ from app.services.highlight_service import (
     HighlightConfig,
     TranscriptValidationError,
     analyze_transcript,
+)
+from app.services.render_service import (
+    VERTICAL_HEIGHT,
+    VERTICAL_WIDTH,
+    render_prepared_vertical_clip,
+)
+from app.services.subtitle_service import (
+    TEMPLATE_NAMES,
+    SubtitleTemplateSettings,
+    SubtitleValidationError,
+    prepare_subtitles,
+    render_ass,
 )
 from app.services.runtime_checks import check_media_tools
 from app.services.media_paths import (
@@ -185,6 +197,8 @@ app.add_middleware(
     HighlightRequestBodyLimitMiddleware,
     max_bytes=MAX_HIGHLIGHT_REQUEST_BODY_BYTES,
     limiter=highlight_analysis_limiter,
+    paths=("/video/highlights", "/video/subtitles", "/jobs/renders"),
+    limiter_paths=("/video/highlights", "/video/subtitles", "/jobs/renders"),
 )
 
 
@@ -221,6 +235,61 @@ class HighlightAnalysisRequest(BaseModel):
         if isinstance(value, bool):
             raise ValueError("Boolean values are not valid highlight settings.")
         return value
+
+
+class SubtitleRequest(BaseModel):
+    transcription: dict[str, Any]
+    clip_start: float = Field(default=0, ge=0, allow_inf_nan=False)
+    clip_end: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    template_id: Literal["clean", "bold", "highlight"] = "clean"
+    font_size: int = Field(default=48, ge=24, le=80)
+    margin_vertical: int = Field(default=110, ge=40, le=320)
+    margin_horizontal: int = Field(default=48, ge=20, le=120)
+    text_color: str = Field(default="#FFFFFF", pattern=r"^#[0-9a-fA-F]{6}$")
+    highlight_color: str = Field(default="#00D7FF", pattern=r"^#[0-9a-fA-F]{6}$")
+    outline_width: int = Field(default=3, ge=0, le=6)
+    background: bool = False
+    background_color: str = Field(default="#101010", pattern=r"^#[0-9a-fA-F]{6}$")
+    background_opacity: int = Field(default=65, ge=0, le=100)
+    alignment: Literal[2, 5, 8] = 2
+
+    @field_validator(
+        "clip_start", "clip_end", "font_size", "margin_vertical", "margin_horizontal",
+        "outline_width", "background_opacity",
+        mode="before",
+    )
+    @classmethod
+    def reject_boolean_subtitle_settings(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("Boolean values are not valid subtitle settings.")
+        return value
+
+    @field_validator("background", mode="before")
+    @classmethod
+    def require_boolean_background(cls, value):
+        if not isinstance(value, bool):
+            raise ValueError("Subtitle background must be a boolean.")
+        return value
+
+
+class RenderJobRequest(SubtitleRequest):
+    input_path: str
+    clip_end: float = Field(gt=0, allow_inf_nan=False)
+
+
+def _subtitle_settings(request: SubtitleRequest) -> SubtitleTemplateSettings:
+    return SubtitleTemplateSettings(
+        font_size=request.font_size,
+        margin_vertical=request.margin_vertical,
+        margin_horizontal=request.margin_horizontal,
+        text_color=request.text_color,
+        highlight_color=request.highlight_color,
+        outline_width=request.outline_width,
+        background=request.background,
+        background_color=request.background_color,
+        background_opacity=request.background_opacity,
+        alignment=request.alignment,
+    )
 
 
 def _resolve_input(path: str) -> Path:
@@ -520,3 +589,142 @@ def video_highlights(req: HighlightAnalysisRequest):
         )
     except TranscriptValidationError as error:
         raise HTTPException(422, str(error)) from error
+
+
+def _validate_render_source(input_path: str, clip_start: float, clip_end: float) -> Path:
+    media_path = _resolve_input(input_path)
+    try:
+        source_duration = get_video_duration(str(media_path))
+    except RuntimeError as error:
+        raise HTTPException(500, "Unable to inspect video duration.") from error
+    if (
+        clip_start < 0
+        or clip_end <= clip_start
+        or clip_end > source_duration
+        or clip_end - clip_start > 90
+    ):
+        raise HTTPException(422, "Render interval must fit within the video and be at most 90 seconds.")
+    return media_path
+
+
+def _validate_render_job(request: RenderJobRequest):
+    media_path = _validate_render_source(
+        request.input_path, request.clip_start, request.clip_end
+    )
+    settings = _subtitle_settings(request)
+    try:
+        document = prepare_subtitles(
+            request.transcription,
+            clip_start=request.clip_start,
+            clip_end=request.clip_end,
+        )
+        render_ass(document, request.template_id, settings)
+    except SubtitleValidationError as error:
+        raise HTTPException(422, str(error)) from error
+    return media_path, document, settings
+
+
+@app.post("/video/subtitles")
+def video_subtitles(request: SubtitleRequest):
+    """Return bounded SRT and structured cues from supplied transcription data."""
+    settings = _subtitle_settings(request)
+    try:
+        document = prepare_subtitles(
+            request.transcription,
+            clip_start=request.clip_start,
+            clip_end=request.clip_end,
+        )
+        render_ass(document, request.template_id, settings)
+        result = document.to_dict(request.template_id, settings)
+    except SubtitleValidationError as error:
+        raise HTTPException(422, str(error)) from error
+    return result
+
+
+@app.post("/jobs/renders", status_code=202)
+def submit_render_job(request: RenderJobRequest):
+    manager = _get_job_manager()
+    try:
+        reservation = manager.reserve()
+    except JobQueueFull as error:
+        raise HTTPException(429, "Render job queue is full. Try again later.") from error
+    except JobManagerStopped as error:
+        raise HTTPException(503, "Render job service is unavailable.") from error
+
+    try:
+        with media_resource_limiter.try_acquire() as acquired:
+            if not acquired:
+                raise HTTPException(429, MEDIA_BUSY_MESSAGE)
+            _, document, settings = _validate_render_job(request)
+        input_path = request.input_path
+        clip_start = request.clip_start
+        clip_end = request.clip_end
+        template_id = request.template_id
+        output_metadata = {
+            "kind": "vertical_subtitled_render",
+            "media_type": "video/mp4",
+            "width": VERTICAL_WIDTH,
+            "height": VERTICAL_HEIGHT,
+            "duration": clip_end - clip_start,
+            "clip_start": clip_start,
+            "clip_end": clip_end,
+            "template": {
+                "id": template_id,
+                "name": TEMPLATE_NAMES[template_id],
+                "settings": {
+                    "font_size": settings.font_size,
+                    "margin_vertical": settings.margin_vertical,
+                    "margin_horizontal": settings.margin_horizontal,
+                    "text_color": settings.text_color,
+                    "highlight_color": settings.highlight_color,
+                    "outline_width": settings.outline_width,
+                    "background": settings.background,
+                    "background_color": settings.background_color,
+                    "background_opacity": settings.background_opacity,
+                    "alignment": settings.alignment,
+                },
+            },
+            "subtitles": {
+                "format": "ass",
+                "mode": document.mode,
+                "cue_count": len(document.cues),
+                "warnings": [
+                    {"code": code, "count": count}
+                    for code, count in sorted(document.warnings.items())
+                ],
+            },
+        }
+
+        def render_job() -> str:
+            with media_resource_limiter.acquire():
+                media_path = _validate_render_source(input_path, clip_start, clip_end)
+                with clip_output_store.writing() as output:
+                    render_prepared_vertical_clip(
+                        str(media_path),
+                        str(output),
+                        clip_start,
+                        clip_end,
+                        document,
+                        template_id=template_id,
+                        settings=settings,
+                        on_published=lambda info: clip_output_store.record_published_identity(
+                            output.name, info
+                        ),
+                    )
+                    return output.name
+
+        return manager.submit_reserved(
+            reservation,
+            render_job,
+            error_message="Subtitle video rendering failed.",
+            result_metadata=output_metadata,
+        )
+    except JobQueueFull as error:
+        manager.release(reservation)
+        raise HTTPException(429, "Render job queue is full. Try again later.") from error
+    except JobManagerStopped as error:
+        manager.release(reservation)
+        raise HTTPException(503, "Render job service is unavailable.") from error
+    except BaseException:
+        manager.release(reservation)
+        raise

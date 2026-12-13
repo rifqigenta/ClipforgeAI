@@ -1,4 +1,5 @@
 from collections import OrderedDict
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import math
@@ -38,6 +39,7 @@ class _JobRecord:
     completed_at: str | None = None
     output_filename: str | None = None
     error: str | None = None
+    result_metadata: dict | None = None
 
     def snapshot(self) -> dict:
         result = {
@@ -51,6 +53,8 @@ class _JobRecord:
             result["output_filename"] = self.output_filename
         if self.status == "failed" and self.error is not None:
             result["error"] = self.error
+        if self.result_metadata is not None:
+            result["metadata"] = deepcopy(self.result_metadata)
         return result
 
 
@@ -128,6 +132,7 @@ class InProcessJobManager:
         reservation: str,
         operation: Callable[[], str],
         error_message: str = "Job failed.",
+        result_metadata: dict | None = None,
     ) -> dict:
         with self._lock:
             if not self._accepting:
@@ -139,7 +144,12 @@ class InProcessJobManager:
 
             self._prune_history()
             job_id = uuid4().hex
-            record = _JobRecord(job_id=job_id, status="queued", created_at=self._now())
+            record = _JobRecord(
+                job_id=job_id,
+                status="queued",
+                created_at=self._now(),
+                result_metadata=deepcopy(result_metadata) if result_metadata is not None else None,
+            )
             initial_status = record.snapshot()
             self._jobs[job_id] = record
             try:

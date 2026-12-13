@@ -55,6 +55,18 @@ class JobManagerTests(unittest.TestCase):
         self.assertNotIn("private", str(completed))
         self.assertNotIn("error", completed)
 
+    def test_optional_job_result_metadata_is_preserved_in_snapshots(self):
+        metadata = {"kind": "vertical_render", "size": {"width": 720}}
+        reservation = self.manager.reserve()
+        submitted = self.manager.submit_reserved(
+            reservation,
+            lambda: "render.mp4",
+            result_metadata=metadata,
+        )
+        submitted["metadata"]["size"]["width"] = 1
+        completed = wait_for_status(self.manager, submitted["job_id"], {"completed"})
+        self.assertEqual(completed["metadata"], metadata)
+
     def test_failed_job_uses_sanitized_error(self):
         def fail():
             raise RuntimeError(r"C:\private\input.mp4: internal ffmpeg details")
