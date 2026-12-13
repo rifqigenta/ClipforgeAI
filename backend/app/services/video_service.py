@@ -76,6 +76,7 @@ import os
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Callable
 
 
 PROBE_TIMEOUT_SECONDS = 15
@@ -132,7 +133,14 @@ def get_video_duration(path: str) -> float:
     return duration
 
 
-def create_clip(input_path: str, output_path: str, start: float, duration: float, vertical: bool = True) -> str:
+def create_clip(
+    input_path: str,
+    output_path: str,
+    start: float,
+    duration: float,
+    vertical: bool = True,
+    on_published: Callable[[os.stat_result], None] | None = None,
+) -> str:
     target = Path(output_path)
     if target.exists():
         raise RuntimeError("Output file already exists.")
@@ -163,6 +171,9 @@ def create_clip(input_path: str, output_path: str, start: float, duration: float
                 raise RuntimeError("Media processing produced no output.")
             # Linking publishes atomically and fails if another file already exists.
             os.link(temp_output, target)
+            if on_published is not None:
+                # The temporary inode is the exact inode linked to the final target.
+                on_published(temp_output.stat())
         except FileExistsError as error:
             raise RuntimeError("Output file already exists.") from error
         except RuntimeError:

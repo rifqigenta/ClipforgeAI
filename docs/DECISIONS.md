@@ -20,6 +20,16 @@ The current model setup uses CPU, `int8`, defaults to the `small` model, and cre
 
 The current clip routes write generated MP4s under a relative `storage/clips` directory and return only the output filename. No database is currently used to track them.
 
+### Require persistent ownership records for managed outputs
+
+Generated output names use 32 lowercase hexadecimal UUID4 characters plus `.mp4`, and collision reservation retries before rendering. A hidden adjacent `.<filename>.clipforge.json` sidecar is atomically published only after successful clip publication. It records the schema version and file identity metadata (filename, size, modification time, device, and file ID). Listing, preview, download, deletion, and retention require this record to parse and match the file. Existing files, including legacy names and user-created matching-pattern files, are never automatically adopted. A crash between output and record publication leaves an unmanaged orphan; a missing or inconsistent record fails closed. Reader and writer leases protect application-managed concurrent operations.
+
+Each ownership sidecar carries an HMAC-SHA256 signature over canonicalized metadata. A persistent 32-byte key is atomically created at `storage/.clipforge-ownership.key`, outside the clips directory. POSIX creation/read restricts permissions to the owner where supported; Windows relies on inherited ACLs. If the key is missing or malformed while ownership records exist, the store fails closed and does not regenerate it; restoring the original key is required to recognize existing outputs. This authenticates against an actor who can modify clips but cannot access the key. It does not provide cryptographic protection against a malicious process running as the same OS user, which can read the key.
+
+After a render is published, registration failure triggers best-effort removal only if the file identity still matches the identity captured at publication. Where conditional directory-relative unlink is unavailable (the current Windows fallback), or when identity cannot be verified or cleanup fails, the output is left as an unmanaged orphan. The original registration exception remains chained for internal diagnostics; API errors are sanitized. On POSIX, supported file opens and unlinks use no-follow directory-relative operations. On Windows, this implementation uses path validation and file-identity comparisons because portable equivalent directory-handle operations are unavailable. FFmpeg still receives paths on all platforms. Concurrent external replacement or mutation of the output directory is unsupported, and the directory should remain writable only by the local ClipForge user/process.
+
+Retention uses `CLIPFORGE_CLIP_RETENTION_DAYS` and is disabled by default. A positive value enables startup cleanup and the explicit cleanup endpoint; cleanup age is based on modification time and applies only to managed complete outputs. This avoids deleting deliverables unless the user opts in.
+
 ### Use a bounded in-process manager for background clip jobs
 
 Background clip rendering uses one standard-library worker with two additional admission slots by default. Admission is reserved before FFprobe validation. A process-local bounded semaphore allows one media-intensive task at a time across background clip rendering, synchronous clipping, and transcription. Shutdown waits up to 10 seconds by default; if active work remains, it retains `processing` status and its daemon worker may finish later. Job state is thread-safe and process-local, so it is lost on restart. The synchronous clip route remains available for compatibility.
@@ -32,6 +42,8 @@ For the approved MVP scope, do not add Redis, Kafka, Celery, paid APIs, or simil
 
 - A clean Python 3.12 installation has not yet been verified in a separate environment.
 - Jobs and media-intensive work are bounded within one process. Jobs still lack cancellation and progress reporting, and multiple application processes would each have their own limits.
+- Output locking and retention coordination are process-local; run one backend process for consistent application-managed operations. Retention remains disabled unless explicitly configured. External filesystem mutation is unsupported, and sidecars do not defend against a malicious same-user process.
+- Loss or corruption of the ownership key makes existing signed outputs unavailable through output APIs until the original key is restored. The application will not silently replace it when sidecars are present.
 - The current default language is Indonesian (`id`) and model default is `small`; configurability and performance tuning remain planned work.
 
 ## Open

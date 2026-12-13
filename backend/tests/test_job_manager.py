@@ -26,6 +26,12 @@ def wait_for_status(manager, job_id, expected, timeout=2):
     raise AssertionError(f"Job {job_id} did not reach {expected}")
 
 
+def mocked_clip_output(_input, output, *_args, **kwargs):
+    Path(output).write_bytes(b"mock output")
+    if "on_published" in kwargs:
+        kwargs["on_published"](Path(output).stat())
+
+
 class JobManagerTests(unittest.TestCase):
     def setUp(self):
         self.manager = InProcessJobManager()
@@ -309,7 +315,10 @@ class SharedMediaRouteLimiterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             with patch("app.main._validate_clip_request", return_value=(Path("safe.mp4"), 10.0)):
                 with patch.object(main, "CLIPS_DIR", Path(temp_dir)):
-                    with patch("app.main.create_clip"):
+                    with patch(
+                        "app.main.create_clip",
+                        side_effect=mocked_clip_output,
+                    ):
                         result = main.video_clip(self.request)
                     self.assertEqual(Path(result["output"]).name, result["output"])
                     self.assert_shared_permit_available()
@@ -348,9 +357,12 @@ class SharedMediaRouteLimiterTests(unittest.TestCase):
         entered_render = threading.Event()
         release_render = threading.Event()
 
-        def mocked_render(*_args, **_kwargs):
+        def mocked_render(_input, output, *_args, **kwargs):
             entered_render.set()
             release_render.wait(2)
+            Path(output).write_bytes(b"mock output")
+            if "on_published" in kwargs:
+                kwargs["on_published"](Path(output).stat())
 
         with tempfile.TemporaryDirectory() as temp_dir:
             with patch("app.main._validate_clip_request", return_value=(Path("safe.mp4"), 10.0)):
@@ -410,7 +422,10 @@ class ClipJobAPITests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             with patch("app.main._validate_clip_request", return_value=(Path("safe.mp4"), 10.0)) as validate:
                 with patch.object(main, "CLIPS_DIR", Path(temp_dir)):
-                    with patch("app.main.create_clip"):
+                    with patch(
+                        "app.main.create_clip",
+                        side_effect=mocked_clip_output,
+                    ):
                         submitted = main.submit_clip_job(self.request)
                         self.assertEqual(submitted["status"], "queued")
                         self.assertNotIn("output_filename", submitted)

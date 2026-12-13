@@ -15,7 +15,8 @@ This roadmap is planned work, not a description of current functionality. It ref
 - [x] Validate requested clip intervals against media duration.
 - [x] Add subprocess timeouts and cleanup of failed partial outputs.
 - [x] Define output filenames and failure cleanup behavior.
-- [ ] Define retention and expiration for completed outputs.
+- [x] Add generated clip listing, browser preview/range streaming, download, and individual deletion.
+- [x] Add opt-in retention cleanup restricted to managed outputs; leave it disabled by default.
 
 ## 3. Resource controls for the target machine
 
@@ -37,6 +38,7 @@ This roadmap is planned work, not a description of current functionality. It ref
 ## 6. Verification and maintenance
 
 - Add focused coverage for request validation, subprocess failures, transcription response shape, and output lifecycle.
+- [x] Cover generated output listing, range streaming, download, deletion, retention, and active-file protection with mocked/temp-file tests.
 - Add structured logs and concise local API usage documentation.
 
 ## Constraints

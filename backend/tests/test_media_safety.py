@@ -113,7 +113,12 @@ class ClipValidationTests(unittest.TestCase):
             with patch.dict(os.environ, {"CLIPFORGE_MEDIA_DIR": str(workspace)}):
                 with patch.object(main, "CLIPS_DIR", output_dir):
                     with patch("app.main.get_video_duration", return_value=10.0):
-                        with patch("app.main.create_clip"):
+                        def fake_render(_input, output, *_args, **kwargs):
+                            Path(output).write_bytes(b"mock output")
+                            if "on_published" in kwargs:
+                                kwargs["on_published"](Path(output).stat())
+
+                        with patch("app.main.create_clip", side_effect=fake_render):
                             response = main.video_clip(request)
 
         self.assertEqual(set(response), {"output"})

@@ -90,14 +90,24 @@
 #     logger.exception("Transcription error")
 #     raise HTTPException(status_code=500, detail=str(error))
 
+import asyncio
 import logging
-import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
+from starlette.responses import Response, StreamingResponse
 
+from app.services.clip_storage import (
+    ClipOutputBusy,
+    ClipOutputNotFound,
+    ClipOutputStore,
+    ClipStorageUnavailable,
+    InvalidByteRange,
+    InvalidClipFilename,
+    parse_byte_range,
+)
 from app.services.job_manager import (
     InProcessJobManager,
     JobManagerStopped,
@@ -116,6 +126,19 @@ from app.services.video_service import create_clip, get_video_duration, get_vide
 logger = logging.getLogger(__name__)
 CLIPS_DIR = Path("storage/clips")
 MEDIA_BUSY_MESSAGE = "Media processing is busy. Try again later."
+clip_output_store = ClipOutputStore(lambda: CLIPS_DIR)
+
+
+class _LeasedStreamingResponse(StreamingResponse):
+    def __init__(self, content, handle, **kwargs):
+        self._handle = handle
+        super().__init__(content, **kwargs)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._handle.close()
 
 
 @asynccontextmanager
@@ -129,6 +152,14 @@ async def lifespan(_: FastAPI):
             logger.info("Media tools available: %s", "; ".join(versions.values()))
         except RuntimeError as error:
             logger.warning("Media tools unavailable: %s", error)
+
+        retention_days = clip_output_store.configured_retention_days()
+        if retention_days is not None:
+            try:
+                removed = clip_output_store.cleanup(retention_days)
+                logger.info("Clip retention cleanup removed %s old clips.", removed)
+            except ClipStorageUnavailable:
+                logger.warning("Clip retention cleanup could not access clip storage.")
 
         yield
     finally:
@@ -204,13 +235,25 @@ def video_clip(req: ClipRequest):
         if not acquired:
             raise HTTPException(429, MEDIA_BUSY_MESSAGE)
         media_path, _ = _validate_clip_request(req)
-        CLIPS_DIR.mkdir(parents=True, exist_ok=True)
-        output = str(CLIPS_DIR / f"{uuid.uuid4().hex[:8]}.mp4")
         try:
-            create_clip(str(media_path), output, req.start, req.duration, req.vertical)
-        except RuntimeError as error:
+            with clip_output_store.writing() as output:
+                try:
+                    create_clip(
+                        str(media_path),
+                        str(output),
+                        req.start,
+                        req.duration,
+                        req.vertical,
+                        on_published=lambda info: clip_output_store.record_published_identity(
+                            output.name, info
+                        ),
+                    )
+                except RuntimeError as error:
+                    raise HTTPException(500, "Video clip processing failed.") from error
+                filename = output.name
+        except (ClipStorageUnavailable, InvalidClipFilename, ClipOutputBusy) as error:
             raise HTTPException(500, "Video clip processing failed.") from error
-    return {"output": Path(output).name}
+    return {"output": filename}
 
 
 @app.post("/jobs/clips", status_code=202)
@@ -227,10 +270,18 @@ def submit_clip_job(req: ClipRequest):
         with media_resource_limiter.acquire():
             # Revalidate when execution begins in case the media changed while queued.
             media_path, _ = _validate_clip_request(req)
-            CLIPS_DIR.mkdir(parents=True, exist_ok=True)
-            output = CLIPS_DIR / f"{uuid.uuid4().hex[:8]}.mp4"
-            create_clip(str(media_path), str(output), req.start, req.duration, req.vertical)
-            return output.name
+            with clip_output_store.writing() as output:
+                create_clip(
+                    str(media_path),
+                    str(output),
+                    req.start,
+                    req.duration,
+                    req.vertical,
+                    on_published=lambda info: clip_output_store.record_published_identity(
+                        output.name, info
+                    ),
+                )
+                return output.name
 
     try:
         with media_resource_limiter.acquire():
@@ -256,7 +307,131 @@ def get_clip_job(job_id: str):
     job = _get_job_manager().get(job_id)
     if job is None:
         raise HTTPException(404, "Clip job not found.")
+    if job["status"] == "completed" and not clip_output_store.contains(
+        job.get("output_filename", "")
+    ):
+        job.pop("output_filename", None)
     return job
+
+
+def _stream_generated_clip(filename: str, range_header: str | None, attachment: bool):
+    try:
+        handle = clip_output_store.open_for_read(filename)
+    except InvalidClipFilename as error:
+        raise HTTPException(400, "Invalid clip filename.") from error
+    except ClipOutputNotFound as error:
+        raise HTTPException(404, "Generated clip not found.") from error
+    except ClipOutputBusy as error:
+        raise HTTPException(409, "Generated clip is currently being written.") from error
+    except ClipStorageUnavailable as error:
+        raise HTTPException(500, "Generated clip is unavailable.") from error
+
+    try:
+        requested_range = parse_byte_range(range_header, handle.size_bytes)
+    except InvalidByteRange as error:
+        handle.close()
+        return Response(
+            status_code=416,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes */{handle.size_bytes}",
+            },
+        )
+
+    if requested_range is None:
+        start, end = 0, handle.size_bytes - 1
+        status_code = 200
+    else:
+        start, end = requested_range
+        status_code = 206
+
+    content_length = max(0, end - start + 1)
+
+    async def stream_file():
+        remaining = content_length
+        try:
+            await asyncio.to_thread(handle.file.seek, start)
+            while remaining:
+                chunk = await asyncio.to_thread(handle.file.read, min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+        finally:
+            handle.close()
+
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(content_length),
+        "Content-Disposition": (
+            f'{"attachment" if attachment else "inline"}; filename="{filename}"'
+        ),
+    }
+    if status_code == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{handle.size_bytes}"
+    return _LeasedStreamingResponse(
+        stream_file(),
+        handle,
+        status_code=status_code,
+        media_type="video/mp4",
+        headers=headers,
+    )
+
+
+@app.get("/clips")
+def list_generated_clips(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+):
+    try:
+        return clip_output_store.list_clips(limit=limit, offset=offset)
+    except ClipStorageUnavailable as error:
+        raise HTTPException(500, "Clip storage is unavailable.") from error
+
+
+@app.get("/clips/{filename}/preview")
+def preview_generated_clip(
+    filename: str,
+    range_header: str | None = Header(default=None, alias="Range"),
+):
+    return _stream_generated_clip(filename, range_header, attachment=False)
+
+
+@app.get("/clips/{filename}/download")
+def download_generated_clip(
+    filename: str,
+    range_header: str | None = Header(default=None, alias="Range"),
+):
+    return _stream_generated_clip(filename, range_header, attachment=True)
+
+
+@app.delete("/clips/{filename}", status_code=204)
+def delete_generated_clip(filename: str):
+    try:
+        clip_output_store.delete(filename)
+    except InvalidClipFilename as error:
+        raise HTTPException(400, "Invalid clip filename.") from error
+    except ClipOutputNotFound as error:
+        raise HTTPException(404, "Generated clip not found.") from error
+    except ClipOutputBusy as error:
+        raise HTTPException(409, "Generated clip is currently in use.") from error
+    except ClipStorageUnavailable as error:
+        raise HTTPException(500, "Unable to delete generated clip.") from error
+    return Response(status_code=204)
+
+
+@app.post("/clips/cleanup")
+def cleanup_generated_clips():
+    retention_days = clip_output_store.configured_retention_days()
+    try:
+        deleted = clip_output_store.cleanup(retention_days)
+    except ClipStorageUnavailable as error:
+        raise HTTPException(500, "Unable to clean generated clips.") from error
+    return {
+        "deleted": deleted,
+        "retention_days": retention_days,
+        "enabled": retention_days is not None,
+    }
 
 
 # @app.post("/video/transcribe")

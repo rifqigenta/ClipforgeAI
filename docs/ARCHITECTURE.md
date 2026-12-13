@@ -8,6 +8,8 @@ This document describes the checked-in implementation only. Planned components a
 - `backend/app/services/video_service.py` invokes the external `ffprobe` and `ffmpeg` commands with bounded timeouts and sanitized service errors.
 - `backend/app/services/media_paths.py` resolves requested input paths inside the configured local media workspace.
 - `backend/app/services/job_manager.py` runs bounded in-process clip jobs on standard-library worker threads and protects job state with a lock.
+- `backend/app/services/clip_storage.py` lists, streams, deletes, and retains only clips with persistent, validated ownership sidecars while coordinating active writers and readers.
+- `backend/app/services/resource_limiter.py` serializes CPU/RAM-intensive clip and transcription work within the process.
 - `backend/app/services/transcription_service.py` lazily initializes and reuses one Faster Whisper model in the process.
 - `backend/requirements.txt` pins FastAPI and its associated Python packages, including the imported `faster-whisper` package.
 - `bot/`, `frontend/`, and `docs/` had no tracked feature implementation before this documentation batch.
@@ -26,12 +28,25 @@ Job state is process-local and is lost on restart. On shutdown, new admission st
 |---|---|
 | `GET /health` | Returns `{"status": "healthy"}`. |
 | `GET /video/info?path=...` | Requires an existing file inside the media workspace and returns JSON decoded from `ffprobe -show_format` without the source filename. It does not request stream details. |
-| `POST /video/clip` | Requires an existing input file inside the media workspace; accepts `start >= 0`, `0 < duration <= 90`, and `vertical` (default `true`). It validates the interval against probed media duration, creates `storage/clips` relative to the process working directory, and returns the output filename. |
-| `POST /video/transcribe` | Requires an existing input file inside the media workspace; accepts optional `hotwords`; returns detected language, media duration, segments, and word timestamp arrays. |
-| `POST /jobs/clips` | Accepts the same clip request as `POST /video/clip`, validates the source and interval, and returns HTTP 202 with the initial queued job record. Queue saturation returns HTTP 429. |
+| `POST /video/clip` | Requires an existing input file inside the media workspace; accepts `start >= 0`, `0 < duration <= 90`, and `vertical` (default `true`). It validates the interval, writes through the output store, and returns the output filename. A busy media permit returns HTTP 429. |
+| `POST /video/transcribe` | Requires an existing input file inside the media workspace; accepts optional `hotwords`; returns detected language, media duration, segments, and word timestamp arrays. A busy media permit returns HTTP 429. |
+| `POST /jobs/clips` | Reserves bounded capacity before validating the source and interval, then returns HTTP 202 with the initial queued job record. Queue saturation returns HTTP 429. |
 | `GET /jobs/{job_id}` | Returns job state and timestamps; completed records include an output filename and failed records include a sanitized error. Unknown IDs return HTTP 404. |
+| `GET /clips?limit=100&offset=0` | Lists existing managed MP4 outputs newest first with filename, size in bytes, UTC creation time, and media type. Missing output storage returns an empty list. |
+| `GET /clips/{filename}/preview` | Streams a managed clip as `video/mp4`; supports one byte range and returns HTTP 206 or HTTP 416 as appropriate. |
+| `GET /clips/{filename}/download` | Streams a managed clip as an attachment; supports one byte range. |
+| `DELETE /clips/{filename}` | Deletes one managed clip; rejects invalid filenames with HTTP 400, missing files with HTTP 404, and files currently being written or streamed with HTTP 409. |
+| `POST /clips/cleanup` | Deletes old managed clips according to `CLIPFORGE_CLIP_RETENTION_DAYS`. Retention disabled returns zero deletions. |
 
-Input paths may be workspace-relative or absolute paths that resolve within the workspace. `CLIPFORGE_MEDIA_DIR` configures the workspace; its default is `backend/storage/media`. Traversal and paths resolving through symlinks outside the workspace are rejected. There is no upload, download, or project-management route.
+Input paths may be workspace-relative or absolute paths that resolve within the workspace. `CLIPFORGE_MEDIA_DIR` configures the workspace; its default is `backend/storage/media`. Traversal and paths resolving through symlinks outside the workspace are rejected. Input media is not uploaded by these routes; output downloads are limited to managed clips in the output directory.
+
+## Generated clip outputs
+
+Synchronous and background clip routes reserve a collision-checked UUID4 hexadecimal filename (32 lowercase hex characters plus `.mp4`) before calling the existing atomic video service. On clean render completion, the output store writes an adjacent hidden `.<filename>.clipforge.json` ownership record through a temporary file and atomic hard-link publication. The record contains a schema version, filename, size, modification time, device, and file ID, plus an HMAC-SHA256 signature over canonicalized metadata. The persistent 32-byte secret key is atomically initialized at `storage/.clipforge-ownership.key`, adjacent to but outside `storage/clips`; POSIX permissions are restricted to the owner where supported, while Windows relies on inherited file ACLs. Only complete regular outputs with a valid signature and matching current file metadata are treated as managed. If the key is absent or malformed while any ownership sidecar exists, verification fails closed and the key is not regenerated. Restore the original key to recover access. Existing legacy files and user-created matching-pattern files remain untouched and unavailable through output APIs.
+
+The HMAC prevents forgery by an actor able to modify the clips directory but unable to read the separate key. It does not protect against a malicious process running as the same OS user, which can access the key. Record creation follows output publication, so a crash in between leaves an unmanaged orphan. If registration fails after publication, the store attempts rollback only when the captured file identity still matches. Conditional directory-relative unlink is attempted where supported; on Windows, where this implementation lacks a portable safe conditional unlink, the file is left in place. Identity mismatch or cleanup failure can also leave an unmanaged orphan. The original registration exception is propagated for internal handling and API errors remain sanitized.
+
+Preview and download hold a reader lease from safe open until the streamed response finishes or disconnects. The response supports a single byte range, sends `Accept-Ranges`, `Content-Length`, and `Content-Range` for partial responses, and uses inline or attachment disposition. The store rejects traversal, symlinked output roots/files, missing files, and files without a valid ownership record. Delete returns HTTP 409 for files with active readers or writers. Retention cleanup uses modification time, skips active readers/writers and all files without a valid ownership record, and runs at startup plus explicit cleanup requests when `CLIPFORGE_CLIP_RETENTION_DAYS` is an integer from 1 through 36,500. Its default is disabled (`0`); invalid, non-positive, or out-of-range values also disable it. Application locks are process-local; use one backend process for consistent coordination. POSIX directory-relative no-follow operations are used for supported open/unlink paths. Windows path checks and file-identity comparisons are best-effort because equivalent portable directory-handle operations are unavailable here. FFmpeg publication remains path-based on both platforms; concurrent external mutation of the output directory is unsupported. Sidecars detect accidental inconsistency but are not cryptographic authentication against same-user processes.
 
 ## Video processing
 
@@ -43,6 +58,10 @@ Input paths may be workspace-relative or absolute paths that resolve within the 
 
 The model package is imported when the backend module loads, but model weights are not initialized or downloaded until transcription is requested. The checked-in requirements pin `faster-whisper` at version 1.2.1.
 
+## Automated test coverage
+
+`backend/tests/` covers runtime prerequisite checks; media path and clip processing safety; job lifecycle, capacity, and shutdown; shared resource limits; output ownership, retention, and reader/writer coordination; and FastAPI ASGI route binding. Output route checks include listing/pagination, preview and download, byte-range responses, deletion, and cleanup. POSIX-only descriptor-relative cases are skipped on Windows; symlink-specific tests can skip when symlink creation is unavailable. Automated tests do not process real media, initialize Whisper, exercise external filesystem mutation races, validate multi-process coordination, or verify a clean installation in a separate environment.
+
 ## Runtime and storage
 
-The API uses local filesystem inputs and output paths. Clip storage is relative to the working directory; the README run command starts Uvicorn from `backend`, so output lands in `backend/storage/clips`. There is no output expiration or cleanup service. FFmpeg, FFprobe, and model files are external runtime requirements; the repository bundles none of them.
+The API uses local filesystem inputs and output paths. Clip storage is relative to the working directory; the README run command starts Uvicorn from `backend`, so output lands in `backend/storage/clips`. Retention is opt-in and managed through the output store. FFmpeg, FFprobe, and model files are external runtime requirements; the repository bundles none of them.
