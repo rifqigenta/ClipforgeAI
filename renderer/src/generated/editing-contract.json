@@ -1,0 +1,278 @@
+{
+  "schema": {
+    "$defs": {
+      "CameraConfiguration": {
+        "additionalProperties": false,
+        "properties": {
+          "movement_preset": {
+            "default": "static",
+            "enum": [
+              "static",
+              "steady_reframe",
+              "subtle_push_in",
+              "slow_drift",
+              "slow_push_in",
+              "micro_punch_in",
+              "tracked_reframe"
+            ],
+            "title": "Movement Preset",
+            "type": "string"
+          },
+          "intensity": {
+            "default": 0.0,
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Intensity",
+            "type": "number"
+          }
+        },
+        "title": "CameraConfiguration",
+        "type": "object"
+      },
+      "CaptionConfiguration": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "animation_preset": {
+            "default": "gentle_fade",
+            "enum": [
+              "gentle_fade",
+              "line_fade",
+              "phrase_reveal",
+              "word_pop",
+              "keyword_emphasis",
+              "none"
+            ],
+            "title": "Animation Preset",
+            "type": "string"
+          },
+          "keyword_highlighting": {
+            "default": false,
+            "title": "Keyword Highlighting",
+            "type": "boolean"
+          },
+          "position": {
+            "default": "lower_third",
+            "enum": [
+              "lower_third",
+              "center",
+              "upper_third"
+            ],
+            "title": "Position",
+            "type": "string"
+          },
+          "typography_preset": {
+            "default": "clean_sans",
+            "enum": [
+              "clean_sans",
+              "editorial_sans",
+              "editorial_serif",
+              "bold_sans",
+              "cinematic_sans",
+              "luxury_serif"
+            ],
+            "title": "Typography Preset",
+            "type": "string"
+          }
+        },
+        "title": "CaptionConfiguration",
+        "type": "object"
+      },
+      "MotionGraphicsConfiguration": {
+        "additionalProperties": false,
+        "properties": {
+          "preset": {
+            "default": "none",
+            "enum": [
+              "none",
+              "audio_waveform",
+              "accent_shapes",
+              "soft_light",
+              "chapter_card",
+              "callout_minimal",
+              "callout_cards",
+              "kinetic_titles"
+            ],
+            "title": "Preset",
+            "type": "string"
+          },
+          "enabled": {
+            "default": false,
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "title": "MotionGraphicsConfiguration",
+        "type": "object"
+      },
+      "SoundDesignConfiguration": {
+        "additionalProperties": false,
+        "properties": {
+          "preset": {
+            "default": "minimal_natural",
+            "enum": [
+              "podcast_clean",
+              "podcast_punch",
+              "cinematic_warm",
+              "cinematic_build",
+              "explainer_light",
+              "minimal_natural",
+              "social_punch",
+              "luxury_ambient"
+            ],
+            "title": "Preset",
+            "type": "string"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "title": "SoundDesignConfiguration",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "description": "Safe, compact renderer inputs; no paths or executable code are accepted.",
+    "properties": {
+      "schema_version": {
+        "const": 1,
+        "default": 1,
+        "title": "Schema Version",
+        "type": "integer"
+      },
+      "style_family_id": {
+        "default": "minimal_editorial",
+        "title": "Style Family Id",
+        "type": "string"
+      },
+      "style_variant_id": {
+        "default": "editorial_classic",
+        "title": "Style Variant Id",
+        "type": "string"
+      },
+      "aspect_ratio": {
+        "default": "9:16",
+        "enum": [
+          "9:16",
+          "16:9",
+          "1:1"
+        ],
+        "title": "Aspect Ratio",
+        "type": "string"
+      },
+      "captions": {
+        "$ref": "#/$defs/CaptionConfiguration"
+      },
+      "camera": {
+        "$ref": "#/$defs/CameraConfiguration"
+      },
+      "motion_graphics": {
+        "$ref": "#/$defs/MotionGraphicsConfiguration"
+      },
+      "transition_preset": {
+        "default": "clean_cut",
+        "enum": [
+          "clean_cut",
+          "quick_cut",
+          "cross_dissolve",
+          "dip_to_black",
+          "graphic_wipe"
+        ],
+        "title": "Transition Preset",
+        "type": "string"
+      },
+      "sound_design": {
+        "$ref": "#/$defs/SoundDesignConfiguration"
+      },
+      "b_roll_strategy": {
+        "default": "none",
+        "enum": [
+          "none",
+          "motion_graphics_only",
+          "licensed_local_when_available"
+        ],
+        "title": "B Roll Strategy",
+        "type": "string"
+      }
+    },
+    "title": "EditingConfiguration",
+    "type": "object"
+  },
+  "defaults": {
+    "schema_version": 1,
+    "style_family_id": "minimal_editorial",
+    "style_variant_id": "editorial_classic",
+    "aspect_ratio": "9:16",
+    "captions": {
+      "enabled": true,
+      "animation_preset": "gentle_fade",
+      "keyword_highlighting": false,
+      "position": "lower_third",
+      "typography_preset": "clean_sans"
+    },
+    "camera": {
+      "movement_preset": "static",
+      "intensity": 0.0
+    },
+    "motion_graphics": {
+      "preset": "none",
+      "enabled": false
+    },
+    "transition_preset": "clean_cut",
+    "sound_design": {
+      "preset": "minimal_natural",
+      "enabled": true
+    },
+    "b_roll_strategy": "none"
+  },
+  "styles": [
+    {
+      "family_id": "kinetic_podcast",
+      "variant_ids": [
+        "kinetic_conversation",
+        "kinetic_punchy"
+      ]
+    },
+    {
+      "family_id": "cinematic_storytelling",
+      "variant_ids": [
+        "cinematic_reflective",
+        "cinematic_reveal"
+      ]
+    },
+    {
+      "family_id": "modern_explainer",
+      "variant_ids": [
+        "explainer_clear",
+        "explainer_annotated"
+      ]
+    },
+    {
+      "family_id": "minimal_editorial",
+      "variant_ids": [
+        "editorial_classic",
+        "editorial_compact"
+      ]
+    },
+    {
+      "family_id": "dynamic_social",
+      "variant_ids": [
+        "social_hook",
+        "social_burst"
+      ]
+    },
+    {
+      "family_id": "premium_luxury",
+      "variant_ids": [
+        "luxury_refined",
+        "luxury_cinematic"
+      ]
+    }
+  ]
+}

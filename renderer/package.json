@@ -1,0 +1,33 @@
+{
+  "name": "clipforge-remotion-renderer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.10"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test dist/tests/*.test.js && node scripts/verify-contract.mjs",
+    "test:render": "npm run build && node tests/run-synthetic.mjs",
+    "contract:refresh": "node scripts/verify-contract.mjs --write",
+    "browser:ensure": "remotion browser ensure",
+    "render": "node dist/src/cli.js"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.549",
+    "@remotion/bundler": "4.0.549",
+    "@remotion/renderer": "4.0.549",
+    "ajv": "8.17.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "remotion": "4.0.549"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.30",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "typescript": "5.8.3"
+  }
+}

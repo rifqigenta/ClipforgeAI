@@ -6,7 +6,7 @@ import logging
 import math
 from pathlib import Path
 from queue import Empty, Full, Queue
-from threading import Lock, RLock, Thread
+from threading import Event, Lock, RLock, Thread
 from time import monotonic
 from typing import Callable
 from uuid import uuid4
@@ -16,7 +16,7 @@ DEFAULT_WORKERS = 1
 DEFAULT_QUEUE_CAPACITY = 2
 DEFAULT_JOB_HISTORY = 1000
 DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 10.0
-JOB_STATES = {"queued", "processing", "completed", "failed"}
+JOB_STATES = {"queued", "processing", "completed", "failed", "cancelled"}
 logger = logging.getLogger(__name__)
 
 
@@ -32,6 +32,35 @@ class InvalidJobReservation(Exception):
     pass
 
 
+class JobCancelled(Exception):
+    """Raised by a controlled worker after it has stopped cancellable work."""
+
+
+class JobControl:
+    """Small, thread-safe control surface for jobs that support cancellation."""
+
+    def __init__(self, manager: "InProcessJobManager", job_id: str, cancel_event: Event):
+        self.job_id = job_id
+        self.cancel_event = cancel_event
+        self._manager = manager
+
+    def set_stage(self, stage: str) -> bool:
+        return self._manager._set_stage(self.job_id, stage)
+
+    def begin_commit(self, stage: str = "registering_output") -> bool:
+        return self._manager._begin_commit(self.job_id, stage)
+
+    def raise_if_cancelled(self) -> None:
+        if self.cancel_event.is_set():
+            raise JobCancelled("Job was cancelled.")
+
+    def report_progress(self, progress: float, stage: str) -> bool:
+        return self._manager._report_progress(self.job_id, progress, stage)
+
+    def update_result_metadata(self, metadata: dict) -> bool:
+        return self._manager._update_result_metadata(self.job_id, metadata)
+
+
 @dataclass
 class _JobRecord:
     job_id: str
@@ -42,6 +71,10 @@ class _JobRecord:
     output_filename: str | None = None
     error: str | None = None
     result_metadata: dict | None = None
+    stage: str | None = None
+    progress: float | None = None
+    cancellable: bool = False
+    cancel_event: Event | None = None
 
     def snapshot(self) -> dict:
         result = {
@@ -57,6 +90,10 @@ class _JobRecord:
             result["error"] = self.error
         if self.result_metadata is not None:
             result["metadata"] = deepcopy(self.result_metadata)
+        if self.stage is not None:
+            result["stage"] = self.stage
+        if self.progress is not None:
+            result["progress"] = self.progress
         return result
 
 
@@ -155,11 +192,108 @@ class InProcessJobManager:
             initial_status = record.snapshot()
             self._jobs[job_id] = record
             try:
-                self._queue.put_nowait((job_id, operation, error_message))
+                self._queue.put_nowait((job_id, operation, error_message, False))
             except Full as error:
                 del self._jobs[job_id]
                 raise JobQueueFull("Clip job queue is full.") from error
             return initial_status
+
+    def submit_controlled_reserved(
+        self,
+        reservation: str,
+        operation: Callable[[JobControl], str],
+        error_message: str = "Job failed.",
+        result_metadata: dict | None = None,
+    ) -> dict:
+        """Submit a job that reports stages and cooperatively supports cancellation."""
+        with self._lock:
+            if not self._accepting:
+                self._reservations.discard(reservation)
+                raise JobManagerStopped("Job manager is not accepting work.")
+            if reservation not in self._reservations:
+                raise InvalidJobReservation("Job admission reservation is invalid.")
+            self._reservations.remove(reservation)
+            self._prune_history()
+            job_id = uuid4().hex
+            record = _JobRecord(
+                job_id=job_id,
+                status="queued",
+                created_at=self._now(),
+                result_metadata=deepcopy(result_metadata) if result_metadata is not None else None,
+                stage="queued",
+                cancellable=True,
+                cancel_event=Event(),
+            )
+            initial_status = record.snapshot()
+            self._jobs[job_id] = record
+            try:
+                self._queue.put_nowait((job_id, operation, error_message, True))
+            except Full as error:
+                del self._jobs[job_id]
+                raise JobQueueFull("Clip job queue is full.") from error
+            return initial_status
+
+    def cancel(self, job_id: str) -> str:
+        """Return accepted, rejected, or not_found without changing terminal jobs."""
+        with self._lock:
+            record = self._jobs.get(job_id)
+            if record is None:
+                return "not_found"
+            if record.status == "queued" and record.cancellable:
+                record.status = "cancelled"
+                record.stage = "cancelled"
+                record.completed_at = self._now()
+                record.cancellable = False
+                if record.cancel_event is not None:
+                    record.cancel_event.set()
+                return "accepted"
+            if record.status == "processing" and record.cancellable:
+                if record.cancel_event is not None:
+                    record.cancel_event.set()
+                return "accepted"
+            return "rejected"
+
+    def _set_stage(self, job_id: str, stage: str) -> bool:
+        with self._lock:
+            record = self._jobs.get(job_id)
+            if record is None or record.status != "processing" or (record.cancel_event and record.cancel_event.is_set()):
+                return False
+            record.stage = stage
+            return True
+
+    def _begin_commit(self, job_id: str, stage: str) -> bool:
+        with self._lock:
+            record = self._jobs.get(job_id)
+            if record is None or record.status != "processing" or (record.cancel_event and record.cancel_event.is_set()):
+                return False
+            record.stage = stage
+            record.cancellable = False
+            return True
+
+    def _report_progress(self, job_id: str, progress: float, stage: str) -> bool:
+        if isinstance(progress, bool) or not isinstance(progress, (int, float)) or not math.isfinite(progress) or not 0 <= progress <= 100:
+            raise ValueError("Job progress must be finite and between 0 and 100.")
+        if not isinstance(stage, str) or not stage or len(stage) > 80:
+            raise ValueError("Job stage must be a short non-empty string.")
+        with self._lock:
+            record = self._jobs.get(job_id)
+            if record is None or record.status != "processing" or (record.cancel_event and record.cancel_event.is_set()):
+                return False
+            record.progress = float(progress)
+            record.stage = stage
+            return True
+
+    def _update_result_metadata(self, job_id: str, metadata: dict) -> bool:
+        if not isinstance(metadata, dict):
+            raise ValueError("Job metadata must be an object.")
+        with self._lock:
+            record = self._jobs.get(job_id)
+            if record is None or record.status != "processing":
+                return False
+            if record.result_metadata is None:
+                record.result_metadata = {}
+            record.result_metadata.update(deepcopy(metadata))
+            return True
 
     def submit(
         self,
@@ -190,6 +324,9 @@ class InProcessJobManager:
                     return
                 self._accepting = False
                 self._reservations.clear()
+                for record in self._jobs.values():
+                    if record.status == "processing" and record.cancellable and record.cancel_event is not None:
+                        record.cancel_event.set()
                 self._fail_queued_locked(
                     "Job stopped because the application is shutting down."
                 )
@@ -213,7 +350,7 @@ class InProcessJobManager:
                     continue
 
                 try:
-                    job_id, operation, error_message = item
+                    job_id, operation, error_message, controlled = item
                     current_job_id = job_id
                     with self._lock:
                         record = self._jobs.get(job_id)
@@ -229,22 +366,41 @@ class InProcessJobManager:
                             continue
                         record.status = "processing"
                         record.started_at = self._now()
+                        if controlled:
+                            record.stage = "waiting_for_resources"
 
                     try:
-                        output_filename = operation()
+                        if controlled:
+                            record = self._jobs.get(job_id)
+                            control = JobControl(self, job_id, record.cancel_event)
+                            output_filename = operation(control)
+                        else:
+                            control = None
+                            output_filename = operation()
                         if not isinstance(output_filename, str) or not output_filename:
                             raise RuntimeError("Job did not produce an output filename.")
                         output_filename = Path(output_filename).name
                     except Exception as error:
-                        logger.error(
-                            "event=background_job_failed job_id=%s error_type=%s",
+                        cancelled = isinstance(error, JobCancelled)
+                        with self._lock:
+                            current_record = self._jobs.get(job_id)
+                            cancelled = cancelled or bool(
+                                current_record and current_record.cancel_event and current_record.cancel_event.is_set()
+                            )
+                        logger.log(
+                            logging.INFO if cancelled else logging.ERROR,
+                            "event=%s job_id=%s error_type=%s",
+                            "background_job_cancelled" if cancelled else "background_job_failed",
                             job_id,
                             type(error).__name__,
                         )
                         with self._lock:
                             record = self._jobs.get(job_id)
                             if record is not None and record.status == "processing":
-                                self._set_failed(record, error_message)
+                                if cancelled:
+                                    self._set_cancelled(record)
+                                else:
+                                    self._set_failed(record, getattr(error, "public_message", error_message))
                     except BaseException:
                         # Preserve process-level signals while recording a terminal state.
                         with self._lock:
@@ -256,9 +412,15 @@ class InProcessJobManager:
                         with self._lock:
                             record = self._jobs.get(job_id)
                             if record is not None and record.status == "processing":
-                                record.status = "completed"
-                                record.output_filename = output_filename
-                                record.completed_at = self._now()
+                                if record.cancel_event and record.cancel_event.is_set():
+                                    self._set_cancelled(record)
+                                else:
+                                    record.status = "completed"
+                                    record.output_filename = output_filename
+                                    if record.stage is not None:
+                                        record.stage = "completed"
+                                    record.cancellable = False
+                                    record.completed_at = self._now()
                     finally:
                         current_job_id = None
                 finally:
@@ -282,7 +444,7 @@ class InProcessJobManager:
             except Empty:
                 break
             try:
-                job_id, _, _ = item
+                job_id, _, _, _ = item
                 record = self._jobs.get(job_id)
                 if record is not None and record.status == "queued":
                     self._set_failed(record, message)
@@ -293,10 +455,23 @@ class InProcessJobManager:
     def _set_failed(record: _JobRecord, message: str) -> None:
         record.status = "failed"
         record.error = message
+        record.output_filename = None
+        record.cancellable = False
+        if record.stage is not None:
+            record.stage = "failed"
+        record.completed_at = InProcessJobManager._now()
+
+    @staticmethod
+    def _set_cancelled(record: _JobRecord) -> None:
+        record.status = "cancelled"
+        record.error = None
+        record.output_filename = None
+        record.cancellable = False
+        record.stage = "cancelled"
         record.completed_at = InProcessJobManager._now()
 
     def _prune_history(self) -> None:
-        terminal = {"completed", "failed"}
+        terminal = {"completed", "failed", "cancelled"}
         while len(self._jobs) >= self._max_history:
             oldest_terminal = next(
                 (job_id for job_id, record in self._jobs.items() if record.status in terminal),

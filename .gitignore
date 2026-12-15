@@ -13,6 +13,10 @@ dist/
 backend/storage/*
 !backend/storage/.gitkeep
 
+# Renderer runtime data and synthetic media
+renderer/workspace/*
+!renderer/workspace/.gitkeep
+
 # IDE
 .vscode/
 .idea/

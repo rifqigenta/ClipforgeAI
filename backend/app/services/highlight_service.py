@@ -96,47 +96,24 @@ def analyze_transcript(
     Segment-level defects are omitted and counted in ``warnings``. Invalid
     transcript envelopes and invalid configuration raise TranscriptValidationError.
     """
-    if not isinstance(transcript, Mapping):
-        raise TranscriptValidationError("Transcript must be an object.")
-    duration = transcript.get("duration")
-    if not _is_finite_number(duration) or duration <= 0:
-        raise TranscriptValidationError("Transcript duration must be a finite positive number.")
-
-    raw_segments = transcript.get("segments")
-    if not isinstance(raw_segments, list):
-        raise TranscriptValidationError("Transcript segments must be a list.")
-    if len(raw_segments) > MAX_TRANSCRIPT_SEGMENTS:
-        raise TranscriptValidationError(
-            f"Transcript cannot contain more than {MAX_TRANSCRIPT_SEGMENTS} segments."
-        )
-    total_text_chars = sum(
-        len(segment.get("text", ""))
-        for segment in raw_segments
-        if isinstance(segment, Mapping) and isinstance(segment.get("text", ""), str)
-    )
-    if total_text_chars > MAX_TRANSCRIPT_TEXT_CHARS:
-        raise TranscriptValidationError("Transcript text exceeds the analysis size limit.")
-
     settings = config or HighlightConfig()
-    warnings: Counter[str] = Counter()
-    segments = _normalize_segments(raw_segments, float(duration), warnings)
-    if not raw_segments:
-        warnings["empty_transcript"] += 1
+    duration, segments, warning_counts = normalize_transcript_segments(transcript)
+    warnings: Counter[str] = Counter(warning_counts)
     if not segments:
         warnings["no_valid_segments"] += 1
         warnings["lexical_novelty_unavailable"] += 1
-        return _result(float(duration), [], warnings)
+        return _result(duration, [], warnings)
 
     features, novelty_available = _score_segments(segments)
     if not novelty_available:
         warnings["lexical_novelty_unavailable"] += 1
-    windows = _candidate_windows(segments, float(duration), settings, features)
+    windows = _candidate_windows(segments, duration, settings, features)
     ranked = _rank_and_deduplicate(windows, settings)
     candidates = [
         _serialize_candidate(index + 1, window, segments)
         for index, window in enumerate(ranked[: settings.max_candidates])
     ]
-    return _result(float(duration), candidates, warnings)
+    return _result(duration, candidates, warnings)
 
 
 def _normalize_segments(
@@ -196,6 +173,43 @@ def _normalize_segments(
         else:
             merged.append(segment)
     return merged
+
+
+def normalize_transcript_segments(
+    transcript: Mapping[str, Any],
+) -> tuple[float, list[_Segment], dict[str, int]]:
+    """Validate a transcript envelope and return its normalized, valid segments.
+
+    This exposes the same segment normalization used by highlight analysis so
+    adjacent deterministic analyzers can consume the existing transcript
+    contract without maintaining a second parser.
+    """
+    if not isinstance(transcript, Mapping):
+        raise TranscriptValidationError("Transcript must be an object.")
+    duration = transcript.get("duration")
+    if not _is_finite_number(duration) or duration <= 0:
+        raise TranscriptValidationError("Transcript duration must be a finite positive number.")
+
+    raw_segments = transcript.get("segments")
+    if not isinstance(raw_segments, list):
+        raise TranscriptValidationError("Transcript segments must be a list.")
+    if len(raw_segments) > MAX_TRANSCRIPT_SEGMENTS:
+        raise TranscriptValidationError(
+            f"Transcript cannot contain more than {MAX_TRANSCRIPT_SEGMENTS} segments."
+        )
+    total_text_chars = sum(
+        len(segment.get("text", ""))
+        for segment in raw_segments
+        if isinstance(segment, Mapping) and isinstance(segment.get("text", ""), str)
+    )
+    if total_text_chars > MAX_TRANSCRIPT_TEXT_CHARS:
+        raise TranscriptValidationError("Transcript text exceeds the analysis size limit.")
+
+    warnings: Counter[str] = Counter()
+    segments = _normalize_segments(raw_segments, float(duration), warnings)
+    if not raw_segments:
+        warnings["empty_transcript"] += 1
+    return float(duration), segments, dict(warnings)
 
 
 def _is_cjk(char: str) -> bool:

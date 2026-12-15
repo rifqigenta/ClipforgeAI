@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, formatApiError, isSupportedVideo, ApiError } from "./api";
-import type { Clip, HighlightCandidate, HighlightResult, Job, JobStatus, SubtitleSettings, Transcription, UploadedMedia } from "./types";
+import type { Clip, HighlightCandidate, HighlightResult, Job, JobStatus, SubtitleSettings, Transcription, UploadedMedia, YouTubeAccount, YouTubeSourceIntake, YouTubeUploadDetails } from "./types";
+import { AssetLibrary, EditingStudio } from "./EditingStudio";
 
 const JOB_STORAGE_KEY = "clipforge.jobs.v1";
 const TEMPLATE_DEFAULTS = {
@@ -36,12 +37,33 @@ export function formatTime(seconds: number): string {
     : `${minutes}:${String(remainder).padStart(2, "0")}`;
 }
 
+export function normalizeYouTubeUrl(value: string): string | null {
+  if (!value || value.length > 2048 || value.trim() !== value) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || url.port || url.hash) return null;
+    const host = url.hostname.toLowerCase().replace(/\.$/, "");
+    let id: string | undefined;
+    const segments = url.pathname.split("/").filter(Boolean);
+    if (["youtube.com", "www.youtube.com", "m.youtube.com"].includes(host)) {
+      if (segments.length === 1 && segments[0] === "watch") {
+        const ids = url.searchParams.getAll("v");
+        if (ids.length === 1) id = ids[0];
+      } else if (segments.length === 2 && ["shorts", "embed", "live"].includes(segments[0]!)) id = segments[1];
+    } else if (["youtu.be", "www.youtu.be"].includes(host) && segments.length === 1) id = segments[0];
+    return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? `https://www.youtube.com/watch?v=${id}` : null;
+  } catch {
+    return null;
+  }
+}
+
 export function StatusBadge({ status }: { status: JobStatus }) {
   const labels: Record<JobStatus, string> = {
     queued: "Queued",
     processing: "In progress",
     completed: "Ready",
     failed: "Failed",
+    cancelled: "Cancelled",
   };
   return <span className={`status-badge status-${status}`}><i aria-hidden="true" />{labels[status]}</span>;
 }
@@ -115,6 +137,25 @@ export default function App() {
   const [dragging, setDragging] = useState(false);
   const [previewErrors, setPreviewErrors] = useState<Record<string, boolean>>({});
   const [notice, setNotice] = useState("");
+  const [youtubeUrl, setYoutubeUrl] = useState("");
+  const [youtubeSourceState, setYoutubeSourceState] = useState<"idle" | "validating" | "retrieving_metadata" | "unsupported_source" | "unavailable" | "failed">("idle");
+  const [youtubeSource, setYoutubeSource] = useState<YouTubeSourceIntake | null>(null);
+  const [youtubeSourceError, setYoutubeSourceError] = useState("");
+  const [youtubeAccount, setYoutubeAccount] = useState<YouTubeAccount | null>(null);
+  const [youtubeAccountError, setYoutubeAccountError] = useState("");
+  const [youtubeAccountLoading, setYoutubeAccountLoading] = useState(false);
+
+  const refreshYouTubeAccount = useCallback(async () => {
+    setYoutubeAccountLoading(true);
+    try {
+      setYoutubeAccount(await api.youtubeAccount());
+      setYoutubeAccountError("");
+    } catch (error) {
+      setYoutubeAccountError(formatApiError(error));
+    } finally {
+      setYoutubeAccountLoading(false);
+    }
+  }, []);
 
   const refreshClips = useCallback(async () => {
     try {
@@ -142,6 +183,7 @@ export default function App() {
   };
 
   useEffect(() => { void refreshClips(); }, [refreshClips]);
+  useEffect(() => { void refreshYouTubeAccount(); }, [refreshYouTubeAccount]);
   useEffect(() => {
     try { sessionStorage.setItem(JOB_STORAGE_KEY, JSON.stringify(jobs)); } catch { /* storage can be disabled */ }
   }, [jobs]);
@@ -203,6 +245,28 @@ export default function App() {
       setUploadError(formatApiError(error));
     } finally {
       setUploadState("idle");
+    }
+  };
+
+  const inspectYouTubeUrl = async () => {
+    setYoutubeSourceError("");
+    setYoutubeSource(null);
+    setYoutubeSourceState("validating");
+    const normalized = normalizeYouTubeUrl(youtubeUrl);
+    if (!normalized) {
+      setYoutubeSourceState("failed");
+      setYoutubeSourceError("Enter a supported secure YouTube video URL.");
+      return;
+    }
+    setYoutubeUrl(normalized);
+    setYoutubeSourceState("retrieving_metadata");
+    try {
+      const result = await api.inspectYouTubeSource(normalized);
+      setYoutubeSource(result);
+      setYoutubeSourceState(result.status === "metadata_retrieved" ? "unsupported_source" : "unavailable");
+    } catch (error) {
+      setYoutubeSourceState("failed");
+      setYoutubeSourceError(formatApiError(error));
     }
   };
 
@@ -291,6 +355,8 @@ export default function App() {
           <a className="nav-link" href="#transcript"><Icon name="wave"/><span>Transcript</span></a>
           <a className="nav-link" href="#highlights"><Icon name="spark"/><span>Highlights</span></a>
           <a className="nav-link" href="#clips"><Icon name="film"/><span>Rendered clips</span><em>{clipsTotal}</em></a>
+          <a className="nav-link" href="#editing-studio"><Icon name="spark"/><span>Editing Studio</span></a>
+          <a className="nav-link" href="#asset-library"><Icon name="folder"/><span>Asset Library</span></a>
         </nav>
         <div className="sidebar-spacer" />
         <div className="local-card"><span className="local-indicator"/><div><b>Running on your machine</b><small>Media stays in your workspace</small></div></div>
@@ -319,6 +385,17 @@ export default function App() {
             <div className="import-copy"><b>{uploadState === "uploading" ? "Uploading and checking your video…" : media ? media.input_path : selectedFileName && uploadError ? selectedFileName : "Drop a video here or browse files"}</b><span>{media ? `${formatBytes(media.size_bytes)} · Ready to transcribe` : "MP4, MOV, MKV, WebM, AVI, M4V · files stay on this machine"}</span></div>
             {uploadState === "uploading" ? <span className="spinner" aria-label="Uploading"/> : <label className="button button-secondary browse-button" htmlFor="media-picker">Browse files</label>}
             {media && <span className="ready-check"><Icon name="check"/></span>}
+          </div>
+          <div className="youtube-source-panel">
+            <div><b>Or inspect a YouTube link</b><p>Metadata lookup only. ClipForge cannot acquire a source video file through the official YouTube API.</p></div>
+            <div className="youtube-source-form"><label htmlFor="youtube-source-url">YouTube video URL</label><div><input id="youtube-source-url" type="url" inputMode="url" placeholder="https://www.youtube.com/watch?v=…" value={youtubeUrl} onChange={(event) => setYoutubeUrl(event.target.value)} disabled={youtubeSourceState === "retrieving_metadata"}/><button className="button button-secondary" type="button" onClick={() => void inspectYouTubeUrl()} disabled={youtubeSourceState === "retrieving_metadata"}>{youtubeSourceState === "retrieving_metadata" ? <><span className="spinner small"/> Retrieving…</> : "Inspect link"}</button></div></div>
+            {youtubeSourceError && <p className="inline-error" role="alert">{youtubeSourceError}</p>}
+            {youtubeSource && <div className={`youtube-source-result ${youtubeSourceState}`} role="status">
+              {youtubeSource.metadata && <div><b>{youtubeSource.metadata.title}</b><span>{youtubeSource.metadata.channel_title || "YouTube video"}{youtubeSource.metadata.duration ? ` · ${youtubeSource.metadata.duration}` : ""}</span></div>}
+              <p>{youtubeSource.message}</p>
+              {youtubeSource.acquisition_status === "unsupported_source" && <span className="youtube-source-state">Source acquisition unsupported · use local upload for transcription</span>}
+            </div>}
+            {youtubeSourceState === "validating" && <span className="hint-text" role="status">Validating the supported YouTube URL…</span>}
           </div>
           {uploadError && <p className="inline-error" role="alert">{uploadError}</p>}
           {media && <div className="source-bar"><span className="source-dot"/><span>Source ready</span><code>{media.input_path}</code><span className="source-size">{formatBytes(media.size_bytes)}</span><button className="text-button" onClick={() => { setMedia(null); setSelectedFileName(""); setTranscription(null); setHighlights(null); setSelectedCandidate(null); setUploadError(""); setNotice("Choose another video to start a new session."); }}>Change video</button></div>}
@@ -354,14 +431,18 @@ export default function App() {
 
         <section className="section-block" id="jobs">
           <div className="section-title"><div><span className="section-kicker">PROCESSING</span><h2>Recent jobs</h2></div>{activeJobIds.length > 0 && <span className="processing-count"><span className="live-dot"/>{activeJobIds.length} active</span>}</div>
-          {jobs.length === 0 ? <div className="empty-panel slim"><span className="empty-icon"><Icon name="clock"/></span><div><b>No render jobs yet</b><p>Queued renders and quick clips will appear here. Job history is kept for this browser session.</p></div></div> : <div className="job-list">{jobs.map((job) => <div className="job-row" key={job.job_id}><span className={`job-icon job-${job.status}`}><Icon name={job.status === "completed" ? "check" : job.status === "failed" ? "film" : "clock"}/></span><span className="job-copy"><b>{job.metadata?.template_id ? `Vertical render · ${String(job.metadata.template_id)} style` : "Vertical clip"}</b><small>{job.status === "processing" ? "Encoding with FFmpeg" : job.status === "queued" ? "Waiting for the local media worker" : job.status === "completed" ? job.output_filename : job.error ?? "Job failed"}</small>{jobErrors[job.job_id] && <small className="job-error">{jobErrors[job.job_id]}</small>}</span><StatusBadge status={job.status}/><span className="job-time">{new Date(job.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span></div>)}</div>}
+          {jobs.length === 0 ? <div className="empty-panel slim"><span className="empty-icon"><Icon name="clock"/></span><div><b>No render jobs yet</b><p>Queued renders and quick clips will appear here. Job history is kept for this browser session.</p></div></div> : <div className="job-list">{jobs.map((job) => <div className="job-row" key={job.job_id}><span className={`job-icon job-${job.status}`}><Icon name={job.status === "completed" ? "check" : job.status === "failed" || job.status === "cancelled" ? "film" : "clock"}/></span><span className="job-copy"><b>{job.metadata?.kind === "remotion_editing_render" ? `Editing render · ${String(job.metadata.style_family_id ?? "Director style")}` : job.metadata?.template_id ? `Vertical render · ${String(job.metadata.template_id)} style` : "Vertical clip"}</b><small>{job.stage ? `Stage: ${job.stage}` : job.status === "processing" ? "Processing locally" : job.status === "queued" ? "Waiting for the local media worker" : job.status === "completed" ? `Ready · ${job.output_filename ?? "output available in clips"}` : job.status === "cancelled" ? "Render cancelled" : job.error ?? "Job failed"}</small>{job.metadata?.kind === "remotion_editing_render" && typeof job.metadata.duration === "number" && typeof job.metadata.width === "number" && typeof job.metadata.height === "number" && <small>{job.metadata.duration.toFixed(1)} sec · {job.metadata.width} × {job.metadata.height} · {String(job.metadata.fps)} fps</small>}{jobErrors[job.job_id] && <small className="job-error">{jobErrors[job.job_id]}</small>}</span><StatusBadge status={job.status}/>{job.metadata?.kind === "remotion_editing_render" && (job.status === "queued" || job.status === "processing") && <button className="text-button" onClick={() => { void api.cancelJob(job.job_id).then(() => setNotice(`Cancellation requested for ${job.job_id}.`)).catch((error) => setJobErrors((current) => ({ ...current, [job.job_id]: formatApiError(error) }))); }}>Cancel</button>}<span className="job-time">{new Date(job.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span></div>)}</div>}
           <p className="hint-text">The API reports queued, processing, completed, or failed states and timestamps. It does not report percentage progress.</p>
         </section>
 
+        <EditingStudio clips={clips} jobs={jobs} media={media} transcription={transcription} candidates={highlights?.candidates ?? []} onJob={addJob}/>
+        <AssetLibrary />
+
         <section className="section-block clips-block" id="clips">
           <div className="section-title"><div><span className="section-kicker">YOUR OUTPUTS</span><h2>Rendered clips <span className="title-count">{clipsTotal}</span></h2></div><button className="text-button refresh-button" onClick={() => void refreshClips()}><Icon name="refresh"/> Refresh list</button></div>
+          <YouTubeAccountPanel account={youtubeAccount} error={youtubeAccountError} loading={youtubeAccountLoading} onRefresh={() => void refreshYouTubeAccount()} onDisconnect={async () => { try { await api.disconnectYouTube(); setYoutubeAccount({ configured: true, connected: false }); setYoutubeAccountError(""); } catch (error) { setYoutubeAccountError(formatApiError(error)); } }}/>
           {clipsError && <div className="inline-error" role="alert">{clipsError}<button className="text-button" onClick={() => void refreshClips()}>Try again</button></div>}
-          {!clipsError && clips.length === 0 ? <div className="empty-panel slim"><span className="empty-icon"><Icon name="film"/></span><div><b>Your finished clips will appear here</b><p>Completed outputs are stored locally and can be previewed or downloaded from this workspace.</p></div><button className="text-button" onClick={() => void refreshClips()}>Refresh</button></div> : <div className="clip-grid">{clips.map((clip) => <ClipCard key={clip.filename} clip={clip} previewError={!!previewErrors[clip.filename]} onPreviewError={() => setPreviewErrors((current) => ({ ...current, [clip.filename]: true }))}/>)}</div>}
+          {!clipsError && clips.length === 0 ? <div className="empty-panel slim"><span className="empty-icon"><Icon name="film"/></span><div><b>Your finished clips will appear here</b><p>Completed outputs are stored locally and can be previewed or downloaded from this workspace.</p></div><button className="text-button" onClick={() => void refreshClips()}>Refresh</button></div> : <div className="clip-grid">{clips.map((clip) => <ClipCard key={clip.filename} clip={clip} youtubeConnected={!!youtubeAccount?.connected} previewError={!!previewErrors[clip.filename]} onPreviewError={() => setPreviewErrors((current) => ({ ...current, [clip.filename]: true }))}/>)}</div>}
           {clips.length < clipsTotal && <div className="load-more-row"><button className="button button-secondary" onClick={() => void loadMoreClips()} disabled={loadingMoreClips}>{loadingMoreClips ? <span className="spinner small"/> : <Icon name="folder"/>}{loadingMoreClips ? "Loading clips…" : `Load more (${clipsTotal - clips.length} remaining)`}</button></div>}
         </section>
         <footer className="page-footer"><span><span className="footer-mark">C</span> CLIPFORGE AI</span><span>Free · Local · Yours</span><a href="#workspace">Back to top ↑</a></footer>
@@ -370,6 +451,112 @@ export default function App() {
   );
 }
 
-function ClipCard({ clip, previewError, onPreviewError }: { clip: Clip; previewError: boolean; onPreviewError: () => void }) {
-  return <article className="clip-card"><div className="clip-player"><video controls preload="metadata" src={api.previewUrl(clip.filename)} onError={onPreviewError} aria-label={`Preview ${clip.filename}`}/>{previewError && <div className="preview-fallback" role="status"><Icon name="film"/><span>Preview unavailable</span><small>The file may have been removed or is temporarily busy.</small></div>}<span className="clip-format">MP4</span></div><div className="clip-details"><b title={clip.filename}>{clip.filename}</b><span>{formatBytes(clip.size_bytes)} <i/> {new Date(clip.created_at).toLocaleDateString()}</span><div className="clip-actions"><a className="button button-secondary" href={api.downloadUrl(clip.filename)}><Icon name="download"/> Download</a><a className="clip-open" href={api.previewUrl(clip.filename)} target="_blank" rel="noreferrer">Open preview ↗</a></div></div></article>;
+function YouTubeAccountPanel({ account, error, loading, onRefresh, onDisconnect }: {
+  account: YouTubeAccount | null; error: string; loading: boolean; onRefresh: () => void; onDisconnect: () => void;
+}) {
+  return <div className="youtube-account-panel">
+    <div><b>YouTube channel</b><span>{account?.connected ? "Authorization saved · checked when an upload starts" : account?.configured ? "Not connected" : "Backend OAuth setup required"}</span>{!account?.configured && <small>Configure backend Google OAuth credentials to enable channel uploads.</small>}{error && <small className="job-error" role="alert">{error}</small>}</div>
+    <div className="youtube-account-actions">
+      {!account?.connected && account?.configured && <a className="button button-secondary" href={api.youtubeConnectUrl()} target="_blank" rel="noreferrer">Connect account</a>}
+      {account?.connected && <button className="button button-secondary" type="button" onClick={onDisconnect}>Disconnect</button>}
+      <button className="text-button" type="button" onClick={onRefresh} disabled={loading}>{loading ? "Checking…" : "Refresh status"}</button>
+    </div>
+  </div>;
+}
+
+function YouTubeUploadPanel({ clip, connected }: { clip: Clip; connected: boolean }) {
+  const [title, setTitle] = useState(`ClipForge edit — ${clip.filename.slice(0, 8)}`);
+  const [description, setDescription] = useState("");
+  const [tags, setTags] = useState("");
+  const [categoryId, setCategoryId] = useState("22");
+  const [visibility, setVisibility] = useState<YouTubeUploadDetails["visibility"]>("private");
+  const [confirmed, setConfirmed] = useState(false);
+  const [job, setJob] = useState<Job | null>(null);
+  const [error, setError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const requestKey = useRef<{ fingerprint: string; id: string } | null>(null);
+  const uploading = job?.status === "queued" || job?.status === "processing";
+
+  useEffect(() => {
+    if (!job || !uploading) return;
+    let stopped = false;
+    const refresh = async () => {
+      try {
+        const latest = await api.getJob(job.job_id);
+        if (!stopped) { setJob(latest); setError(""); }
+      } catch (requestError) {
+        if (!stopped) setError(formatApiError(requestError));
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 2000);
+    return () => { stopped = true; window.clearInterval(timer); };
+  }, [job?.job_id, job?.status, uploading]);
+
+  useEffect(() => {
+    if (job?.status !== "failed" && job?.status !== "cancelled") return;
+    requestKey.current = null;
+    try { sessionStorage.removeItem(`clipforge.youtube.upload.${clip.filename}`); } catch { /* session storage can be disabled */ }
+  }, [job?.status, clip.filename]);
+
+  const startUpload = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!connected || !confirmed || uploading || submitting) return;
+    setSubmitting(true);
+    setError("");
+    const detailsBase = {
+      title: title.trim(), description: description.trim(),
+      tags: tags.split(",").map((tag) => tag.trim()).filter(Boolean),
+      category_id: categoryId, visibility,
+    };
+    const fingerprint = JSON.stringify(detailsBase);
+    if (!requestKey.current) {
+      try {
+        const saved = JSON.parse(sessionStorage.getItem(`clipforge.youtube.upload.${clip.filename}`) ?? "null") as { fingerprint?: unknown; id?: unknown } | null;
+        if (saved && saved.fingerprint === fingerprint && typeof saved.id === "string") requestKey.current = { fingerprint, id: saved.id };
+      } catch { /* session storage can be disabled or malformed */ }
+    }
+    if (requestKey.current?.fingerprint !== fingerprint) {
+      requestKey.current = { fingerprint, id: crypto.randomUUID() };
+    }
+    try { sessionStorage.setItem(`clipforge.youtube.upload.${clip.filename}`, JSON.stringify(requestKey.current)); } catch { /* backend idempotency remains active for the current request */ }
+    try {
+      const result = await api.startYouTubeUpload(clip.filename, {
+        ...detailsBase,
+        confirm_upload: true,
+        request_id: requestKey.current.id,
+      });
+      setJob(result);
+    } catch (requestError) {
+      setError(formatApiError(requestError));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return <details className="youtube-upload-panel">
+    <summary>Upload this rendered output to YouTube</summary>
+    {!connected ? <p className="hint-text">Connect your YouTube account above before starting an upload.</p> : <form onSubmit={(event) => void startUpload(event)}>
+      <label>Title<input value={title} maxLength={100} required onChange={(event) => setTitle(event.target.value)}/></label>
+      <label>Description<textarea value={description} maxLength={5000} rows={3} onChange={(event) => setDescription(event.target.value)}/></label>
+      <label>Tags, separated by commas<input value={tags} onChange={(event) => setTags(event.target.value)}/></label>
+      <div className="youtube-upload-row"><label>Category<select value={categoryId} onChange={(event) => setCategoryId(event.target.value)}><option value="22">People &amp; Blogs</option><option value="24">Entertainment</option><option value="27">Education</option><option value="28">Science &amp; Technology</option><option value="23">Comedy</option><option value="10">Music</option><option value="20">Gaming</option></select></label>
+      <label>Visibility<select value={visibility} onChange={(event) => setVisibility(event.target.value as YouTubeUploadDetails["visibility"])}><option value="private">Private (default)</option><option value="unlisted">Unlisted</option><option value="public">Public</option></select></label></div>
+      <div className="youtube-upload-review"><b>Review</b><span>{title.trim() || "Untitled video"} · {visibility} · {formatBytes(clip.size_bytes)}</span><small>ClipForge uploads the managed MP4 you previewed above. YouTube may continue processing it after transfer completes.</small></div>
+      <label className="youtube-confirm"><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)}/> I confirm this is my video to publish to my channel with the details above.</label>
+      <button className="button button-primary" type="submit" disabled={!confirmed || uploading || submitting}>{submitting ? "Submitting…" : uploading ? "Upload in progress…" : "Upload to YouTube"}</button>
+    </form>}
+    {job && <div className="youtube-upload-status" role="status"><b>{job.status === "completed" ? "Transfer accepted by YouTube" : job.status === "failed" ? "Upload failed" : job.status === "cancelled" ? "Upload cancelled" : job.stage === "queued" ? "Upload queued" : "Uploading to YouTube"}</b>
+      {typeof job.progress === "number" && uploading && <progress max={100} value={job.progress} aria-label="YouTube upload progress"/>}
+      {job.status === "completed" && <p>YouTube accepted the upload. Processing and public availability are not yet confirmed.</p>}
+      {job.error && <p className="job-error">{job.error}</p>}{error && <p className="job-error">{error}</p>}
+      {job.status === "completed" && typeof job.metadata?.youtube_url === "string" && <a href={job.metadata.youtube_url} target="_blank" rel="noreferrer">Open YouTube video</a>}
+      {uploading && <button className="text-button" type="button" onClick={() => void api.cancelYouTubeUpload(job.job_id).then(() => setError("Cancellation requested.")).catch((cancelError) => setError(formatApiError(cancelError)))}>Cancel upload</button>}
+    </div>}
+    {error && !job && <p className="inline-error" role="alert">{error}</p>}
+  </details>;
+}
+
+function ClipCard({ clip, previewError, onPreviewError, youtubeConnected }: { clip: Clip; previewError: boolean; onPreviewError: () => void; youtubeConnected: boolean }) {
+  return <article className="clip-card"><div className="clip-player"><video controls preload="metadata" src={api.previewUrl(clip.filename)} onError={onPreviewError} aria-label={`Preview ${clip.filename}`}/>{previewError && <div className="preview-fallback" role="status"><Icon name="film"/><span>Preview unavailable</span><small>The file may have been removed or is temporarily busy.</small></div>}<span className="clip-format">MP4</span></div><div className="clip-details"><b title={clip.filename}>{clip.filename}</b><span>{formatBytes(clip.size_bytes)} <i/> {new Date(clip.created_at).toLocaleDateString()}</span><div className="clip-actions"><a className="button button-secondary" href={api.downloadUrl(clip.filename)}><Icon name="download"/> Download</a><a className="clip-open" href={api.previewUrl(clip.filename)} target="_blank" rel="noreferrer">Open preview ↗</a></div><YouTubeUploadPanel clip={clip} connected={youtubeConnected}/></div></article>;
 }

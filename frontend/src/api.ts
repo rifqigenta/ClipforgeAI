@@ -1,16 +1,24 @@
 import type {
   ClipList,
+  Asset,
+  EditingDecision,
+  EditingConfiguration,
+  EditingPlan,
   HighlightResult,
   Job,
   SubtitleSettings,
   Transcription,
+  RegisteredStyleFamily,
   UploadedMedia,
+  YouTubeAccount,
+  YouTubeSourceIntake,
+  YouTubeUploadDetails,
 } from "./types";
 
 const configuredBase = import.meta.env.VITE_API_BASE_URL?.trim() || "/api";
 const API_BASE = configuredBase.replace(/\/$/, "");
 const requestTimeoutMs = 30 * 60 * 1000;
-const jobStates = new Set(["queued", "processing", "completed", "failed"]);
+const jobStates = new Set(["queued", "processing", "completed", "failed", "cancelled"]);
 
 export class ApiError extends Error {
   constructor(
@@ -34,6 +42,7 @@ function asJob(value: unknown): Job {
   if (!isRecord(value) || typeof value.job_id !== "string" || !jobStates.has(String(value.status))) {
     return invalidResponse("job status");
   }
+  if (value.progress !== undefined && (!Number.isFinite(value.progress) || Number(value.progress) < 0 || Number(value.progress) > 100)) return invalidResponse("job status");
   return value as Job;
 }
 
@@ -112,6 +121,76 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  async inspectYouTubeSource(url: string): Promise<YouTubeSourceIntake> {
+    const value: unknown = await request("/youtube/source", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url }) });
+    if (!isRecord(value) || !["metadata_retrieved", "metadata_unavailable", "unavailable"].includes(String(value.status))
+      || value.acquisition_status !== "unsupported_source" || typeof value.video_id !== "string" || typeof value.canonical_url !== "string" || typeof value.message !== "string") return invalidResponse("YouTube source intake");
+    return value as YouTubeSourceIntake;
+  },
+
+  youtubeAccount(): Promise<YouTubeAccount> {
+    return request<unknown>("/youtube/account").then((value) => {
+      if (!isRecord(value) || typeof value.configured !== "boolean" || typeof value.connected !== "boolean") return invalidResponse("YouTube account status");
+      return value as YouTubeAccount;
+    });
+  },
+
+  youtubeConnectUrl(): string {
+    return `${API_BASE}/youtube/connect`;
+  },
+
+  disconnectYouTube(): Promise<void> {
+    return request("/youtube/account", { method: "DELETE" });
+  },
+
+  startYouTubeUpload(filename: string, details: YouTubeUploadDetails): Promise<Job> {
+    return request<unknown>("/youtube/uploads", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ output_filename: filename, ...details }),
+    }).then(asJob);
+  },
+
+  cancelYouTubeUpload(jobId: string): Promise<{ job_id: string; status: string }> {
+    return request<{ job_id: string; status: string }>(`/youtube/uploads/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
+  },
+
+  async direct(transcription: Transcription, start: number, end: number, candidate?: { rank: number; score: number; reasons: string[] }, signal?: AbortSignal): Promise<EditingDecision> {
+    const value: unknown = await request("/editing/direct", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ transcription, clip_start: start, clip_end: end, highlight_metadata: candidate ? { rank: candidate.rank, score: candidate.score, reasons: candidate.reasons } : undefined }), signal });
+    if (!isRecord(value) || !isRecord(value.selection) || !isRecord(value.configuration) || !Number.isFinite(value.selection.confidence) || typeof value.selection.family_id !== "string" || typeof value.selection.variant_id !== "string" || !Array.isArray(value.selection.reasons)) return invalidResponse("editing decision");
+    return value as EditingDecision;
+  },
+
+  async listStyles(signal?: AbortSignal): Promise<RegisteredStyleFamily[]> {
+    const value: unknown = await request("/editing/styles", { signal });
+    if (!isRecord(value) || !Array.isArray(value.families) || !value.families.every((family) => isRecord(family) && typeof family.id === "string" && Array.isArray(family.variants) && family.variants.every((variant) => isRecord(variant) && typeof variant.id === "string" && isRecord(variant.configuration)))) return invalidResponse("registered style list");
+    return value.families as RegisteredStyleFamily[];
+  },
+
+  async inspectEditingPlan(inputFilename: string, duration: number, configuration: EditingConfiguration, captions: Array<{ text: string; start: number; end: number; words: Array<{ text: string; start: number; end: number }> }>, signal?: AbortSignal): Promise<EditingPlan> {
+    const value: unknown = await request("/editing/plan", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ input_clip_filename: inputFilename, source_start_seconds: 0, duration_seconds: duration, fps: 30, configuration, captions }), signal });
+    if (!isRecord(value) || !isRecord(value.broll) || !Array.isArray(value.broll.placements) || !Array.isArray(value.broll.motion_graphics) || !isRecord(value.sound_design) || !Array.isArray(value.sound_design.layers)) return invalidResponse("editing plan");
+    return value as EditingPlan;
+  },
+
+  async renderEditing(inputFilename: string, duration: number, configuration: EditingConfiguration, captions: Array<{ text: string; start: number; end: number; words: Array<{ text: string; start: number; end: number }> }>): Promise<Job> {
+    const value = await request<unknown>("/jobs/editing", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ input_clip_filename: inputFilename, source_start_seconds: 0, duration_seconds: duration, fps: 30, configuration, captions }) });
+    return asJob(value);
+  },
+
+  async listAssets(category?: Asset["category"]): Promise<Asset[]> {
+    const value: unknown = await request(`/library/assets?limit=200${category ? `&category=${encodeURIComponent(category)}` : ""}`);
+    if (!isRecord(value) || !Array.isArray(value.assets) || !value.assets.every((asset) => isRecord(asset) && typeof asset.asset_id === "string" && typeof asset.category === "string" && typeof asset.rights_status === "string" && typeof asset.approved_for_use === "boolean")) return invalidResponse("asset list");
+    return value.assets as Asset[];
+  },
+
+  scanAssets(category?: Asset["category"]): Promise<{ indexed: number; updated: number; rejected: number; limit: number }> {
+    return request<{ indexed: number; updated: number; rejected: number; limit: number }>("/library/scan", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(category ? { category } : {}) });
+  },
+
+  updateAsset(assetId: string, metadata: Pick<Asset, "tags" | "description" | "provenance" | "rights_status" | "license_name" | "restrictions" | "approved_for_use">): Promise<Asset> {
+    return request<Asset>("/library/metadata", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ asset_id: assetId, metadata }) });
+  },
   uploadMedia(file: File): Promise<UploadedMedia> {
     return request<unknown>("/media", {
       method: "POST",
@@ -169,6 +248,10 @@ export const api = {
     return request<unknown>(`/jobs/${encodeURIComponent(jobId)}`).then(asJob);
   },
 
+  cancelJob(jobId: string): Promise<{ job_id: string; status: string }> {
+    return request<{ job_id: string; status: string }>(`/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
+  },
+
   listClips(limit = 100, offset = 0): Promise<ClipList> {
     return request<unknown>(`/clips?limit=${limit}&offset=${offset}`).then(asClipList);
   },
@@ -179,6 +262,10 @@ export const api = {
 
   previewUrl(filename: string): string {
     return `${API_BASE}/clips/${encodeURIComponent(filename)}/preview`;
+  },
+
+  sourcePreviewUrl(filename: string): string {
+    return `${API_BASE}/media/${encodeURIComponent(filename)}/preview`;
   },
 
   downloadUrl(filename: string): string {

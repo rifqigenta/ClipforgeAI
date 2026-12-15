@@ -1,11 +1,14 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import App, { formatTime, HighlightCard, StatusBadge } from "./App";
-import type { HighlightCandidate, HighlightResult, Job, JobStatus, Transcription } from "./types";
+import App, { formatTime, HighlightCard, normalizeYouTubeUrl, StatusBadge } from "./App";
+import type { Clip, HighlightCandidate, HighlightResult, Job, JobStatus, Transcription } from "./types";
 
 const mockApi = vi.hoisted(() => ({
   listClips: vi.fn(), uploadMedia: vi.fn(), transcribe: vi.fn(), analyzeHighlights: vi.fn(),
   render: vi.fn(), quickClip: vi.fn(), getJob: vi.fn(), previewUrl: vi.fn(), downloadUrl: vi.fn(), deleteClip: vi.fn(),
+  direct: vi.fn(), renderEditing: vi.fn(), listAssets: vi.fn(), scanAssets: vi.fn(), updateAsset: vi.fn(),
+  listStyles: vi.fn(), inspectEditingPlan: vi.fn(), sourcePreviewUrl: vi.fn(),
+  inspectYouTubeSource: vi.fn(), youtubeAccount: vi.fn(), youtubeConnectUrl: vi.fn(), disconnectYouTube: vi.fn(), startYouTubeUpload: vi.fn(), cancelYouTubeUpload: vi.fn(),
 }));
 
 vi.mock("./api", () => ({
@@ -37,6 +40,15 @@ beforeEach(() => {
   sessionStorage.clear();
   localStorage.clear();
   mockApi.listClips.mockResolvedValue({ clips: [], total: 0, limit: 100, offset: 0 });
+  mockApi.listAssets.mockResolvedValue([]);
+  mockApi.listStyles.mockResolvedValue([]);
+  mockApi.inspectEditingPlan.mockResolvedValue({ broll: { placements: [], motion_graphics: [], rationale: "None", visual_analysis: "not_performed" }, sound_design: { enabled: true, duration: 1, source_gain: 1, layers: [], ducking: "none", limiter: "sample_peak_0_95", rationale: "None" } });
+  mockApi.sourcePreviewUrl.mockReturnValue("/api/media/source.mp4/preview");
+  mockApi.youtubeAccount.mockResolvedValue({ configured: false, connected: false });
+  mockApi.youtubeConnectUrl.mockReturnValue("/api/youtube/connect");
+  mockApi.inspectYouTubeSource.mockResolvedValue({ status: "metadata_retrieved", acquisition_status: "unsupported_source", canonical_url: `https://www.youtube.com/watch?v=dQw4w9WgXcQ`, video_id: "dQw4w9WgXcQ", metadata: { video_id: "dQw4w9WgXcQ", title: "Episode title", channel_title: "Podcast", duration: "PT10M", published_at: null, thumbnail_url: null }, message: "Official YouTube APIs do not provide a source video file for transcription. Use a local file you are authorized to process." });
+  mockApi.startYouTubeUpload.mockResolvedValue(queuedJob);
+  mockApi.direct.mockResolvedValue({ decision_schema_version: 1, selection: { family_id: "minimal_editorial", variant_id: "editorial_classic", confidence: 0.7, method: "deterministic_rules_v1", reasons: ["Test rationale"], used_signals: [], unavailable_signals: [], confidence_meaning: "Rule-score separation; not a probability." }, configuration: { schema_version: 1, style_family_id: "minimal_editorial", style_variant_id: "editorial_classic", aspect_ratio: "9:16", captions: { enabled: true, animation_preset: "gentle_fade", keyword_highlighting: false, position: "lower_third", typography_preset: "clean_sans" }, camera: { movement_preset: "static", intensity: 0 }, motion_graphics: { preset: "none", enabled: false }, transition_preset: "clean_cut", sound_design: { preset: "minimal_natural", enabled: true }, b_roll_strategy: "none" }, analysis: null });
   mockApi.uploadMedia.mockResolvedValue({ input_path: "sample.mp4", size_bytes: 1024 });
   mockApi.transcribe.mockResolvedValue(transcription);
   mockApi.analyzeHighlights.mockResolvedValue(highlights);
@@ -48,16 +60,61 @@ beforeEach(() => {
 });
 
 describe("dashboard review components", () => {
+  it.each([
+    `https://www.youtube.com/watch?v=dQw4w9WgXcQ`,
+    `https://youtu.be/dQw4w9WgXcQ`,
+    `https://www.youtube.com/shorts/dQw4w9WgXcQ`,
+  ])("normalizes supported YouTube URL %s", (url) => {
+    expect(normalizeYouTubeUrl(url)).toBe("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+  });
+
+  it("rejects malformed and non-YouTube links before the API call", async () => {
+    expect(normalizeYouTubeUrl("https://youtube.com.evil.example/watch?v=dQw4w9WgXcQ")).toBeNull();
+    expect(normalizeYouTubeUrl("http://youtube.com/watch?v=dQw4w9WgXcQ")).toBeNull();
+    render(<App/>);
+    fireEvent.change(screen.getByLabelText("YouTube video URL"), { target: { value: "https://example.com/not-youtube" } });
+    fireEvent.click(screen.getByRole("button", { name: "Inspect link" }));
+    expect(await screen.findByText("Enter a supported secure YouTube video URL.")).toBeInTheDocument();
+    expect(mockApi.inspectYouTubeSource).not.toHaveBeenCalled();
+  });
+
+  it("shows metadata while honestly blocking unsupported source acquisition", async () => {
+    render(<App/>);
+    fireEvent.change(screen.getByLabelText("YouTube video URL"), { target: { value: "https://youtu.be/dQw4w9WgXcQ" } });
+    fireEvent.click(screen.getByRole("button", { name: "Inspect link" }));
+    expect(await screen.findByText("Episode title")).toBeInTheDocument();
+    expect(screen.getByText(/Source acquisition unsupported/)).toBeInTheDocument();
+    expect(screen.getByText(/use a local file/i)).toBeInTheDocument();
+  });
+
+  it("requires explicit confirmation for a private-by-default managed-output upload", async () => {
+    const output: Clip = { filename: `${"a".repeat(32)}.mp4`, size_bytes: 1024, created_at: "2026-01-01T00:00:00Z", media_type: "video/mp4" };
+    mockApi.listClips.mockResolvedValue({ clips: [output], total: 1, limit: 100, offset: 0 });
+    mockApi.youtubeAccount.mockResolvedValue({ configured: true, connected: true });
+    render(<App/>);
+    await screen.findByText("Authorization saved · checked when an upload starts");
+    fireEvent.click(screen.getByText("Upload this rendered output to YouTube"));
+    expect(screen.getByLabelText("Visibility")).toHaveValue("private");
+    const uploadButton = screen.getByRole("button", { name: "Upload to YouTube" });
+    expect(uploadButton).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox", { name: /I confirm this is my video/ }));
+    fireEvent.click(uploadButton);
+    await waitFor(() => expect(mockApi.startYouTubeUpload).toHaveBeenCalledOnce());
+    const [filename, details] = mockApi.startYouTubeUpload.mock.calls[0]!;
+    expect(filename).toBe(output.filename);
+    expect(details).toMatchObject({ visibility: "private", confirm_upload: true, title: expect.any(String), request_id: expect.any(String) });
+  });
+
   it("formats timestamps as readable media time", () => {
     expect(formatTime(65)).toBe("1:05");
     expect(formatTime(3661)).toBe("1:01:01");
     expect(formatTime(-3)).toBe("0:00");
   });
 
-  it.each(["queued", "processing", "completed", "failed"] as JobStatus[])("shows the actual %s job state", (status) => {
+  it.each(["queued", "processing", "completed", "failed", "cancelled"] as JobStatus[])("shows the actual %s job state", (status) => {
     render(<StatusBadge status={status}/>);
-    expect(screen.getByText({ queued: "Queued", processing: "In progress", completed: "Ready", failed: "Failed" }[status])).toBeInTheDocument();
-    expect(screen.getByText(/Queued|In progress|Ready|Failed/)).toHaveClass(`status-${status}`);
+    expect(screen.getByText({ queued: "Queued", processing: "In progress", completed: "Ready", failed: "Failed", cancelled: "Cancelled" }[status])).toBeInTheDocument();
+    expect(screen.getByText(/Queued|In progress|Ready|Failed|Cancelled/)).toHaveClass(`status-${status}`);
   });
 
   it("shows score, heuristic explanation, transcript excerpt and components for selection", () => {

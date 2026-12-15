@@ -91,17 +91,27 @@
 #     raise HTTPException(status_code=500, detail=str(error))
 
 import asyncio
+import hashlib
+import json
 import logging
+import math
+import mimetypes
 import os
+import re
+import sqlite3
 import tempfile
+from threading import Lock
 from contextlib import asynccontextmanager
 from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
+from uuid import UUID
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
-from pydantic import BaseModel, Field, field_validator
-from starlette.responses import Response, StreamingResponse
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 
 from app.services.clip_storage import (
     ClipOutputBusy,
@@ -123,6 +133,22 @@ from app.services.highlight_service import (
     TranscriptValidationError,
     analyze_transcript,
 )
+from app.services.clip_analysis_service import TranscriptValidationError as EditingAnalysisValidationError
+from app.services.clip_analysis_service import analyze_clip
+from app.services.editing_configuration import EditingConfiguration, configuration_for_variant
+from app.services.editing_director import select_style
+from app.services.editing_render_service import (
+    InvalidEditingInput,
+    RendererUnavailable,
+    ensure_renderer_available,
+    run_editing_render,
+    validate_source_clip,
+)
+from app.services.broll_service import create_broll_plan
+from app.services.broll_service import MotionGraphic
+from app.services.media_asset_library import AssetCategory, AssetMetadataUpdate, LocalAssetLibrary
+from app.services.sound_design_service import create_sound_design_plan
+from app.services.style_registry import STYLE_FAMILIES
 from app.services.render_service import (
     VERTICAL_HEIGHT,
     VERTICAL_WIDTH,
@@ -151,11 +177,25 @@ from app.request_body_limits import (
 from app.services.resource_limiter import MediaResourceLimiter, media_resource_limiter
 from app.services.transcription_service import transcribe_audio, validate_transcription_config
 from app.services.video_service import create_clip, get_video_duration, get_video_info, has_video_stream
+from app.services.youtube_service import (
+    YouTubeAuthorizationError,
+    YouTubeIntegrationService,
+    YouTubeNotConfigured,
+    YouTubeRemoteError,
+    YouTubeValidationError,
+    normalize_youtube_url,
+    source_intake,
+)
 
 logger = logging.getLogger(__name__)
 CLIPS_DIR = Path("storage/clips")
+RENDERER_DIR = Path(__file__).resolve().parents[2] / "renderer"
 MEDIA_BUSY_MESSAGE = "Media processing is busy. Try again later."
 clip_output_store = ClipOutputStore(lambda: CLIPS_DIR)
+asset_library = LocalAssetLibrary()
+youtube_service = YouTubeIntegrationService()
+_youtube_submission_lock = Lock()
+_youtube_upload_submissions: dict[str, tuple[str, str]] = {}
 MEDIA_UPLOAD_LIMIT_ENV = "CLIPFORGE_MAX_UPLOAD_SIZE_MB"
 DEFAULT_MEDIA_UPLOAD_LIMIT_MB = 1024
 MAX_MEDIA_UPLOAD_LIMIT_MB = 8192
@@ -227,20 +267,41 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Clipper AI", version="0.1.0", lifespan=lifespan)
+
+
+@app.exception_handler(RequestValidationError)
+async def sanitized_editing_validation_error(request: Request, error: RequestValidationError):
+    if request.url.path == "/jobs/editing":
+        return JSONResponse(
+            status_code=422,
+            content={"detail": "Invalid editing configuration or render request."},
+        )
+    if request.url.path.startswith("/youtube/"):
+        return JSONResponse(status_code=422, content={"detail": "Invalid YouTube URL or upload details."})
+    return await request_validation_exception_handler(request, error)
+
+
 highlight_analysis_limiter = MediaResourceLimiter(HIGHLIGHT_ANALYSIS_CONCURRENCY)
 app.add_middleware(
     HighlightRequestBodyLimitMiddleware,
     max_bytes=MAX_HIGHLIGHT_REQUEST_BODY_BYTES,
     limiter=highlight_analysis_limiter,
     paths=(
-        "/video/highlights", "/video/subtitles", "/jobs/renders",
-        "/video/transcribe", "/video/clip", "/jobs/clips",
+        "/video/highlights", "/video/subtitles", "/jobs/renders", "/editing/direct",
+        "/video/transcribe", "/video/clip", "/jobs/clips", "/jobs/editing",
+        "/library/scan", "/library/metadata",
+        "/youtube/source", "/youtube/uploads",
     ),
-    limiter_paths=("/video/highlights", "/video/subtitles", "/jobs/renders"),
+    limiter_paths=("/video/highlights", "/video/subtitles", "/jobs/renders", "/editing/direct"),
     path_limits={
         "/video/transcribe": MAX_SMALL_API_REQUEST_BODY_BYTES,
         "/video/clip": MAX_SMALL_API_REQUEST_BODY_BYTES,
         "/jobs/clips": MAX_SMALL_API_REQUEST_BODY_BYTES,
+        "/jobs/editing": MAX_SMALL_API_REQUEST_BODY_BYTES,
+        "/library/scan": 1024,
+        "/library/metadata": 8192,
+        "/youtube/source": 4096,
+        "/youtube/uploads": 16384,
     },
 )
 
@@ -277,6 +338,25 @@ class HighlightAnalysisRequest(BaseModel):
     def reject_boolean_settings(cls, value):
         if isinstance(value, bool):
             raise ValueError("Boolean values are not valid highlight settings.")
+        return value
+
+
+class EditingDirectorRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    transcription: dict[str, Any]
+    clip_start: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    clip_end: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    highlight_metadata: dict[str, Any] | None = None
+    speaker_count: int | None = Field(default=None, ge=1, le=20)
+    emotional_tone: Literal["calm", "excited", "serious", "sad", "angry", "warm", "humorous"] | None = None
+    context_tags: list[str] | None = Field(default=None, max_length=16)
+
+    @field_validator("clip_start", "clip_end", "speaker_count", mode="before")
+    @classmethod
+    def reject_boolean_director_settings(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("Boolean values are not valid editing director settings.")
         return value
 
 
@@ -318,6 +398,302 @@ class SubtitleRequest(BaseModel):
 class RenderJobRequest(SubtitleRequest):
     input_path: str
     clip_end: float = Field(gt=0, allow_inf_nan=False)
+
+
+class YouTubeSourceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    url: StrictStr = Field(min_length=1, max_length=2048)
+
+
+YOUTUBE_CATEGORY_IDS = {"1", "2", "10", "15", "17", "19", "20", "22", "23", "24", "25", "26", "27", "28", "29"}
+
+
+class YouTubeUploadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    output_filename: StrictStr = Field(pattern=r"^[0-9a-f]{32}\.mp4$")
+    title: StrictStr = Field(min_length=1, max_length=100)
+    description: StrictStr = Field(default="", max_length=5000)
+    tags: list[StrictStr] = Field(default_factory=list, max_length=30)
+    category_id: StrictStr = "22"
+    visibility: Literal["private", "unlisted", "public"] = "private"
+    confirm_upload: StrictBool
+    request_id: StrictStr = Field(min_length=36, max_length=36)
+
+    @field_validator("title", "description", mode="before")
+    @classmethod
+    def validate_youtube_text(cls, value):
+        if not isinstance(value, str) or any(ord(character) < 32 and character not in "\t\n\r" for character in value):
+            raise ValueError("Video text contains unsupported control characters.")
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("tags")
+    @classmethod
+    def validate_youtube_tags(cls, values):
+        normalized = []
+        total = 0
+        for value in values:
+            tag = value.strip()
+            if not tag or len(tag) > 30 or any(ord(character) < 32 for character in tag):
+                raise ValueError("Tags must contain 1–30 printable characters.")
+            if tag not in normalized:
+                normalized.append(tag)
+                total += len(tag) + 1
+        if total > 500:
+            raise ValueError("Combined tags must not exceed 500 characters.")
+        return normalized
+
+    @field_validator("category_id")
+    @classmethod
+    def validate_youtube_category(cls, value):
+        if value not in YOUTUBE_CATEGORY_IDS:
+            raise ValueError("Choose a supported YouTube category.")
+        return value
+
+    @field_validator("confirm_upload", mode="before")
+    @classmethod
+    def require_explicit_upload_confirmation(cls, value):
+        if value is not True:
+            raise ValueError("Confirm that you want to upload this video.")
+        return value
+
+    @field_validator("request_id")
+    @classmethod
+    def validate_request_id(cls, value):
+        try:
+            UUID(value)
+        except ValueError as error:
+            raise ValueError("Upload request ID is invalid.") from error
+        return value.lower()
+
+
+class EditingCaptionWord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: StrictStr = Field(max_length=100)
+    start: float = Field(ge=0, strict=True, allow_inf_nan=False)
+    end: float = Field(gt=0, strict=True, allow_inf_nan=False)
+    keyword: StrictBool | None = None
+
+
+class EditingCaptionCue(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: StrictStr = Field(max_length=500)
+    start: float = Field(ge=0, strict=True, allow_inf_nan=False)
+    end: float = Field(gt=0, strict=True, allow_inf_nan=False)
+    words: list[EditingCaptionWord] = Field(max_length=40)
+
+
+class EditingJobRequest(BaseModel):
+    """Editing render inputs; renderer paths and executable settings are server-owned."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    input_clip_filename: StrictStr = Field(pattern=r"^[0-9a-f]{32}\.mp4$")
+    source_start_seconds: float = Field(default=0, ge=0, strict=True, allow_inf_nan=False)
+    duration_seconds: float = Field(ge=0.1, le=90, strict=True, allow_inf_nan=False)
+    fps: Literal[24, 30, 60] = 30
+    configuration: EditingConfiguration
+    captions: list[EditingCaptionCue] = Field(default_factory=list, max_length=200)
+    preferred_asset_tags: list[StrictStr] = Field(default_factory=list, max_length=12)
+    avoid_asset_ids: list[StrictStr] = Field(default_factory=list, max_length=24)
+
+    @field_validator("fps", mode="before")
+    @classmethod
+    def reject_boolean_fps(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("Boolean values are not valid frame rates.")
+        return value
+
+    @field_validator("captions")
+    @classmethod
+    def validate_caption_ranges(cls, cues, info):
+        duration = info.data.get("duration_seconds")
+        for cue in cues:
+            if duration is not None and cue.end > duration:
+                raise ValueError("Caption timing must fit within the requested clip.")
+            previous_end = cue.start
+            for word in cue.words:
+                if word.start < cue.start or word.end > cue.end or word.end <= word.start:
+                    raise ValueError("Caption word timing must fit within its cue.")
+                if word.start < previous_end:
+                    raise ValueError("Caption word timings must be ordered.")
+                previous_end = word.end
+        return cues
+
+    @field_validator("preferred_asset_tags")
+    @classmethod
+    def validate_preferred_asset_tags(cls, tags):
+        normalized = [tag.strip().lower() for tag in tags]
+        if any(not re.fullmatch(r"[a-z0-9_-]{1,48}", tag) for tag in normalized) or len(set(normalized)) != len(normalized):
+            raise ValueError("Asset preference tags must be unique short identifiers.")
+        return normalized
+
+    @field_validator("avoid_asset_ids")
+    @classmethod
+    def validate_avoided_assets(cls, asset_ids):
+        if any(not re.fullmatch(r"[0-9a-f]{32}", asset_id) for asset_id in asset_ids) or len(set(asset_ids)) != len(asset_ids):
+            raise ValueError("Avoided asset identifiers are invalid or duplicated.")
+        return asset_ids
+
+
+def _editing_plan_snapshot(request: EditingJobRequest):
+    """Run the canonical planners and return only safe, catalog-backed display metadata."""
+    assets = asset_library.available_approved_assets(limit=500)
+    by_id = {asset["asset_id"]: asset for asset in assets}
+    transcript_text = " ".join(cue.text for cue in request.captions)
+    broll = create_broll_plan(
+        text=transcript_text, duration=request.duration_seconds,
+        style_family_id=request.configuration.style_family_id,
+        strategy=request.configuration.b_roll_strategy, assets=assets,
+        preferred_tags=request.preferred_asset_tags, avoid_asset_ids=set(request.avoid_asset_ids),
+        segments=[{"text": cue.text, "start": cue.start, "end": cue.end} for cue in request.captions],
+    )
+    sound = create_sound_design_plan(
+        duration=request.duration_seconds, style_family_id=request.configuration.style_family_id,
+        enabled=request.configuration.sound_design.enabled, assets=assets,
+        preferred_tags=request.preferred_asset_tags,
+        transition_preset=request.configuration.transition_preset,
+    )
+
+    def asset_summary(asset_id: str):
+        asset = by_id.get(asset_id)
+        if asset is None:
+            return None
+        return {
+            "asset_id": asset["asset_id"], "category": asset["category"],
+            "relative_path": asset["relative_path"], "description": asset["description"],
+            "tags": asset["tags"], "rights_status": asset["rights_status"],
+            "approved_for_use": asset["approved_for_use"],
+        }
+
+    display = EditingPlanResponse(
+        broll=InspectedBrollPlanResponse(
+            placements=[{
+                "asset_id": placement.asset_id, "start": placement.start,
+                "duration": placement.duration, "rationale": placement.rationale,
+                "relevance_basis": placement.relevance_basis,
+                "asset": asset_summary(placement.asset_id),
+                "availability": "available" if placement.asset_id in by_id else "unavailable",
+            } for placement in broll.placements],
+            motion_graphics=list(broll.motion_graphics), rationale=broll.rationale,
+            visual_analysis=broll.visual_analysis,
+        ),
+        sound_design=InspectedSoundPlanResponse(
+            enabled=sound.enabled, duration=sound.duration, source_gain=sound.source_gain,
+            layers=[{
+                "asset_id": layer.asset_id, "role": layer.role, "start": layer.start,
+                "duration": layer.duration, "volume": layer.volume, "fade_in": layer.fade_in,
+                "fade_out": layer.fade_out, "duck_under_speech": layer.duck_under_speech,
+                "rationale": layer.rationale, "asset": asset_summary(layer.asset_id),
+                "availability": "available" if layer.asset_id in by_id else "unavailable",
+            } for layer in sound.layers],
+            ducking=sound.ducking, limiter=sound.limiter, rationale=sound.rationale,
+        ),
+    )
+    return broll, sound, display.model_dump(mode="json")
+
+
+class EditingStyleVariantResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    name: str
+    description: str
+    configuration: EditingConfiguration
+
+
+class EditingStyleFamilyResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    name: str
+    description: str
+    default_variant_id: str
+    variants: list[EditingStyleVariantResponse]
+
+
+class EditingStylesResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    families: list[EditingStyleFamilyResponse]
+
+
+class PlannedAssetResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    asset_id: str
+    category: AssetCategory
+    relative_path: str
+    description: str
+    tags: list[str]
+    rights_status: str
+    approved_for_use: bool
+
+
+class PlannedFootageResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    asset_id: str
+    start: float
+    duration: float
+    rationale: str
+    relevance_basis: tuple[str, ...]
+    asset: PlannedAssetResponse | None
+    availability: Literal["available", "unavailable"]
+
+
+class InspectedBrollPlanResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    placements: list[PlannedFootageResponse]
+    motion_graphics: list[MotionGraphic]
+    rationale: str
+    visual_analysis: Literal["not_performed"]
+
+
+class PlannedAudioLayerResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    asset_id: str
+    role: Literal["music", "ambience", "sfx"]
+    start: float
+    duration: float
+    volume: float
+    fade_in: float
+    fade_out: float
+    duck_under_speech: bool
+    rationale: str
+    asset: PlannedAssetResponse | None
+    availability: Literal["available", "unavailable"]
+
+
+class InspectedSoundPlanResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+    duration: float
+    source_gain: float
+    layers: list[PlannedAudioLayerResponse]
+    ducking: Literal["speech_sidechain", "none"]
+    limiter: Literal["sample_peak_0_95"]
+    rationale: str
+
+
+class EditingPlanResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    broll: InspectedBrollPlanResponse
+    sound_design: InspectedSoundPlanResponse
+
+
+class AssetScanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    category: AssetCategory | None = None
+
+
+class AssetListResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    assets: list[dict[str, Any]]
+    limit: int
+
+
+class AssetMetadataRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    asset_id: StrictStr = Field(pattern=r"^[0-9a-f]{32}$")
+    metadata: AssetMetadataUpdate
 
 
 def _subtitle_settings(request: SubtitleRequest) -> SubtitleTemplateSettings:
@@ -364,6 +740,61 @@ def _get_job_manager() -> InProcessJobManager:
     if manager is None:
         raise HTTPException(503, "Clip job service is unavailable.")
     return manager
+
+
+@app.post("/youtube/source")
+def inspect_youtube_source(request: YouTubeSourceRequest):
+    """Inspect a YouTube link using the official metadata API; never fetch its media URL."""
+    try:
+        return source_intake(youtube_service, request.url)
+    except YouTubeValidationError as error:
+        raise HTTPException(422, str(error)) from error
+
+
+@app.get("/youtube/account")
+def youtube_account_status():
+    try:
+        return youtube_service.account_status()
+    except YouTubeNotConfigured:
+        return {"configured": youtube_service.configured(), "connected": False}
+
+
+@app.get("/youtube/connect")
+def youtube_connect():
+    try:
+        return RedirectResponse(youtube_service.create_authorization_url(), status_code=302)
+    except YouTubeNotConfigured as error:
+        raise HTTPException(503, str(error)) from error
+    except YouTubeRemoteError as error:
+        raise HTTPException(429 if error.status == "busy" else 503, error.public_message) from error
+
+
+@app.get("/youtube/oauth/callback", response_class=HTMLResponse)
+def youtube_oauth_callback(code: str | None = None, state: str | None = None, error: str | None = None):
+    code_verifier = youtube_service.consume_oauth_state(state)
+    if not code_verifier:
+        return HTMLResponse("YouTube authorization state was invalid or expired. Return to ClipForge and try again.", status_code=400)
+    if error or not code:
+        return HTMLResponse("YouTube account connection was not completed. Return to ClipForge to retry.", status_code=400)
+    try:
+        youtube_service.exchange_code(code, code_verifier)
+    except (YouTubeAuthorizationError, YouTubeNotConfigured, YouTubeRemoteError):
+        logger.warning("event=youtube_oauth_callback_failed")
+        return HTMLResponse("YouTube account connection failed. Return to ClipForge and reconnect.", status_code=400)
+    return HTMLResponse(
+        "<!doctype html><meta charset='utf-8'><title>ClipForge connected</title>"
+        "<p>YouTube is connected to ClipForge. You can close this window and return to the dashboard.</p>"
+        "<script>window.close()</script>"
+    )
+
+
+@app.delete("/youtube/account", status_code=204)
+def disconnect_youtube_account():
+    try:
+        youtube_service.disconnect()
+    except YouTubeNotConfigured as error:
+        raise HTTPException(503, str(error)) from error
+    return Response(status_code=204)
 
 
 @app.get("/health")
@@ -554,6 +985,250 @@ def get_clip_job(job_id: str):
     return job
 
 
+@app.post("/youtube/uploads", status_code=202)
+def submit_youtube_upload(request: YouTubeUploadRequest):
+    manager = _get_job_manager()
+    account = youtube_service.account_status()
+    if not account.get("configured"):
+        raise HTTPException(503, "Configure YouTube OAuth on the backend before uploading.")
+    if not account.get("connected"):
+        raise HTTPException(409, "Connect a YouTube account before uploading.")
+
+    try:
+        with media_resource_limiter.try_acquire() as acquired:
+            if not acquired:
+                raise HTTPException(429, MEDIA_BUSY_MESSAGE)
+            handle = clip_output_store.open_for_read(request.output_filename)
+            try:
+                if handle.size_bytes <= 0 or handle.size_bytes > 512 * 1024 * 1024:
+                    raise HTTPException(422, "The selected output exceeds the supported upload size.")
+                duration = get_video_duration(str(Path(CLIPS_DIR) / request.output_filename))
+                if not math.isfinite(duration) or duration <= 0 or duration > 90:
+                    raise HTTPException(422, "YouTube uploads are limited to managed clips of 90 seconds or less.")
+            finally:
+                handle.close()
+    except InvalidClipFilename as error:
+        raise HTTPException(422, "Select a valid managed ClipForge output.") from error
+    except ClipOutputNotFound as error:
+        raise HTTPException(404, "The selected managed output is unavailable.") from error
+    except ClipOutputBusy as error:
+        raise HTTPException(409, "The selected output is currently being written or streamed.") from error
+    except ClipStorageUnavailable as error:
+        raise HTTPException(503, "Managed output storage is unavailable.") from error
+    except RuntimeError as error:
+        raise HTTPException(422, "The selected managed output could not be validated as a video.") from error
+
+    fingerprint_payload = request.model_dump(mode="json", exclude={"request_id"})
+    fingerprint = hashlib.sha256(json.dumps(fingerprint_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    with _youtube_submission_lock:
+        existing = _youtube_upload_submissions.get(request.request_id)
+        if existing is not None:
+            previous_fingerprint, previous_job_id = existing
+            if previous_fingerprint != fingerprint:
+                raise HTTPException(409, "This upload request ID was already used for different details.")
+            previous = manager.get(previous_job_id)
+            if previous is not None:
+                return previous
+        try:
+            reservation = manager.reserve()
+        except JobQueueFull as error:
+            raise HTTPException(429, "The local job queue is full. Try again later.") from error
+        except JobManagerStopped as error:
+            raise HTTPException(503, "The local job service is unavailable.") from error
+
+        details = request.model_dump(mode="json")
+        details.pop("request_id", None)
+        details.pop("confirm_upload", None)
+
+        def upload(control):
+            control.set_stage("validating_managed_output")
+            return youtube_service.upload_managed_output(
+                clip_output_store,
+                request.output_filename,
+                details,
+                control,
+            )
+
+        try:
+            job = manager.submit_controlled_reserved(
+                reservation,
+                upload,
+                error_message="YouTube upload failed safely.",
+                result_metadata={
+                    "kind": "youtube_upload",
+                    "output_filename": request.output_filename,
+                    "title": request.title,
+                    "visibility": request.visibility,
+                    "upload_status": "queued",
+                },
+            )
+        except (JobQueueFull, JobManagerStopped) as error:
+            manager.release(reservation)
+            status_code = 429 if isinstance(error, JobQueueFull) else 503
+            raise HTTPException(status_code, "The local job service cannot accept this upload.") from error
+        except BaseException:
+            manager.release(reservation)
+            raise
+        _youtube_upload_submissions[request.request_id] = (fingerprint, job["job_id"])
+        while len(_youtube_upload_submissions) > 1000:
+            _youtube_upload_submissions.pop(next(iter(_youtube_upload_submissions)))
+        return job
+
+
+@app.post("/youtube/uploads/{job_id}/cancel")
+def cancel_youtube_upload(job_id: str):
+    manager = _get_job_manager()
+    job = manager.get(job_id)
+    if job is None or job.get("metadata", {}).get("kind") != "youtube_upload":
+        raise HTTPException(404, "YouTube upload job not found.")
+    result = manager.cancel(job_id)
+    if result == "rejected":
+        raise HTTPException(409, "Upload cancellation was rejected because the upload is no longer cancellable.")
+    return {"job_id": job_id, "status": "cancellation_requested"}
+
+
+@app.get("/library/assets", response_model=AssetListResponse)
+def list_library_assets(category: AssetCategory | None = None, limit: int = Query(default=200, ge=1, le=500)):
+    try:
+        assets = asset_library.list_assets(category=category, limit=limit)
+    except (OSError, sqlite3.Error, RuntimeError) as error:
+        raise HTTPException(503, "Asset library is unavailable.") from error
+    return {"assets": assets, "limit": limit}
+
+
+@app.post("/library/scan")
+def scan_library_assets(request: AssetScanRequest):
+    with media_resource_limiter.try_acquire() as acquired:
+        if not acquired:
+            raise HTTPException(429, MEDIA_BUSY_MESSAGE)
+        try:
+            return asset_library.scan(request.category)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        except (OSError, sqlite3.Error, RuntimeError) as error:
+            raise HTTPException(503, "Asset library scan failed safely.") from error
+
+
+@app.post("/library/metadata")
+def update_library_asset_metadata(request: AssetMetadataRequest):
+    try:
+        asset = asset_library.update_metadata(request.asset_id, request.metadata)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    except (OSError, sqlite3.Error, RuntimeError) as error:
+        raise HTTPException(503, "Asset library is unavailable.") from error
+    if asset is None:
+        raise HTTPException(404, "Asset not found.")
+    return asset
+
+
+@app.post("/jobs/editing", status_code=202)
+def submit_editing_job(request: EditingJobRequest):
+    manager = _get_job_manager()
+    if request.configuration.aspect_ratio != "9:16":
+        raise HTTPException(422, "The current editing renderer supports only 9:16 output.")
+    try:
+        ensure_renderer_available(RENDERER_DIR)
+    except RendererUnavailable as error:
+        raise HTTPException(503, "Renderer unavailable.") from error
+    try:
+        reservation = manager.reserve()
+    except JobQueueFull as error:
+        raise HTTPException(429, "Editing render queue is full. Try again later.") from error
+    except JobManagerStopped as error:
+        raise HTTPException(503, "Editing render service is unavailable.") from error
+
+    try:
+        with media_resource_limiter.try_acquire() as acquired:
+            if not acquired:
+                raise HTTPException(429, MEDIA_BUSY_MESSAGE)
+            validate_source_clip(
+                clip_output_store,
+                CLIPS_DIR,
+                request.input_clip_filename,
+                request.source_start_seconds,
+                request.duration_seconds,
+            )
+        job_request = request.model_dump(mode="json")
+        broll_plan, sound_plan, plan_snapshot = _editing_plan_snapshot(request)
+        job_request["broll_plan"] = broll_plan.model_dump(mode="json")
+        job_request["sound_design_plan"] = sound_plan.model_dump(mode="json")
+        metadata = {
+            "kind": "remotion_editing_render",
+            "media_type": "video/mp4",
+            "width": 720,
+            "height": 1280,
+            "duration": request.duration_seconds,
+            "fps": request.fps,
+            "style_family_id": request.configuration.style_family_id,
+            "style_variant_id": request.configuration.style_variant_id,
+            "broll_placements": len(broll_plan.placements),
+            "motion_graphics": len(broll_plan.motion_graphics),
+            "sound_layers": len(sound_plan.layers),
+            "broll_rationale": broll_plan.rationale,
+            "sound_rationale": sound_plan.rationale,
+            "editing_plan": plan_snapshot,
+        }
+
+        def render(control):
+            return run_editing_render(
+                control=control,
+                limiter=media_resource_limiter,
+                store=clip_output_store,
+                clips_directory=CLIPS_DIR,
+                renderer_root=RENDERER_DIR,
+                request=job_request,
+                asset_library=asset_library,
+            )
+
+        return manager.submit_controlled_reserved(
+            reservation,
+            render,
+            error_message="Render failed.",
+            result_metadata=metadata,
+        )
+    except InvalidEditingInput as error:
+        manager.release(reservation)
+        raise HTTPException(422, "Invalid input clip.") from error
+    except JobQueueFull as error:
+        manager.release(reservation)
+        raise HTTPException(429, "Editing render queue is full. Try again later.") from error
+    except JobManagerStopped as error:
+        manager.release(reservation)
+        raise HTTPException(503, "Editing render service is unavailable.") from error
+    except HTTPException:
+        manager.release(reservation)
+        raise
+    except BaseException:
+        manager.release(reservation)
+        raise
+
+
+@app.post("/jobs/{job_id}/cancel")
+def cancel_editing_job(job_id: str):
+    result = _get_job_manager().cancel(job_id)
+    if result == "not_found":
+        raise HTTPException(404, "Editing job not found.")
+    if result == "rejected":
+        raise HTTPException(409, "Cancellation rejected; the job is no longer cancellable.")
+    return {"job_id": job_id, "status": "cancellation_requested"}
+
+
+@app.get("/jobs/{job_id}/output")
+def get_editing_job_output(
+    job_id: str,
+    range_header: str | None = Header(default=None, alias="Range"),
+):
+    job = _get_job_manager().get(job_id)
+    if job is None:
+        raise HTTPException(404, "Editing job not found.")
+    if job.get("status") != "completed" or not job.get("output_filename"):
+        raise HTTPException(409, "Editing output is not available yet.")
+    if not clip_output_store.contains(job["output_filename"]):
+        raise HTTPException(404, "Editing output is no longer available.")
+    return _stream_generated_clip(job["output_filename"], range_header, attachment=True)
+
+
 def _stream_generated_clip(filename: str, range_header: str | None, attachment: bool):
     try:
         handle = clip_output_store.open_for_read(filename)
@@ -637,6 +1312,55 @@ def preview_generated_clip(
     return _stream_generated_clip(filename, range_header, attachment=False)
 
 
+@app.get("/media/{filename}/preview")
+def preview_source_media(
+    filename: str,
+    range_header: str | None = Header(default=None, alias="Range"),
+):
+    """Stream one supported media-workspace filename for the Studio source player."""
+    try:
+        _validate_upload_filename(filename)
+        path = _resolve_input(filename)
+        source = path.open("rb")
+        size = os.fstat(source.fileno()).st_size
+    except HTTPException:
+        raise
+    except (OSError, RuntimeError, ValueError) as error:
+        raise HTTPException(404, "Source media is unavailable.") from error
+    try:
+        requested_range = parse_byte_range(range_header, size)
+    except InvalidByteRange:
+        source.close()
+        return Response(status_code=416, headers={"Accept-Ranges": "bytes", "Content-Range": f"bytes */{size}"})
+    if requested_range is None:
+        start, end, status = 0, size - 1, 200
+    else:
+        start, end = requested_range
+        status = 206
+    content_length = max(0, end - start + 1)
+
+    async def stream_source():
+        remaining = content_length
+        try:
+            await asyncio.to_thread(source.seek, start)
+            while remaining:
+                chunk = await asyncio.to_thread(source.read, min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+        finally:
+            source.close()
+
+    headers = {
+        "Accept-Ranges": "bytes", "Content-Length": str(content_length),
+        "Content-Disposition": f"inline; filename*=UTF-8''{quote(filename, safe='')}",
+    }
+    if status == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return StreamingResponse(stream_source(), status_code=status, media_type=mimetypes.guess_type(filename)[0] or "video/mp4", headers=headers)
+
+
 @app.get("/clips/{filename}/download")
 def download_generated_clip(
     filename: str,
@@ -717,6 +1441,59 @@ def video_highlights(req: HighlightAnalysisRequest):
         )
     except TranscriptValidationError as error:
         raise HTTPException(422, str(error)) from error
+
+
+@app.post("/editing/direct")
+def editing_direct(req: EditingDirectorRequest):
+    """Analyze one transcript interval and return a validated style decision."""
+    try:
+        analysis = analyze_clip(
+            req.transcription,
+            clip_start=req.clip_start,
+            clip_end=req.clip_end,
+            highlight_metadata=req.highlight_metadata,
+            speaker_count=req.speaker_count,
+            emotional_tone=req.emotional_tone,
+            context_tags=req.context_tags,
+        )
+    except EditingAnalysisValidationError as error:
+        raise HTTPException(422, str(error)) from error
+    return select_style(analysis).model_dump(mode="json")
+
+
+@app.get("/editing/styles", response_model=EditingStylesResponse)
+def editing_styles():
+    """Expose only the backend-registered style choices and their validated defaults."""
+    return {"families": [{
+        "id": family.id, "name": family.name, "description": family.description,
+        "default_variant_id": family.default_variant_id,
+        "variants": [{
+            "id": variant.id, "name": variant.name, "description": variant.description,
+            "configuration": configuration_for_variant(variant.id).model_dump(mode="json"),
+        } for variant in family.variants],
+    } for family in STYLE_FAMILIES]}
+
+
+@app.post("/editing/plan", response_model=EditingPlanResponse)
+def inspect_editing_plan(request: EditingJobRequest):
+    """Return current canonical B-roll and sound plans without queuing a render."""
+    if request.configuration.aspect_ratio != "9:16":
+        raise HTTPException(422, "The current editing renderer supports only 9:16 output.")
+    with media_resource_limiter.try_acquire() as acquired:
+        if not acquired:
+            raise HTTPException(429, MEDIA_BUSY_MESSAGE)
+        try:
+            validate_source_clip(
+                clip_output_store, CLIPS_DIR, request.input_clip_filename,
+                request.source_start_seconds, request.duration_seconds,
+            )
+        except InvalidEditingInput as error:
+            raise HTTPException(422, "Invalid input clip.") from error
+    try:
+        _, _, snapshot = _editing_plan_snapshot(request)
+    except (OSError, sqlite3.Error) as error:
+        raise HTTPException(503, "Asset library is unavailable.") from error
+    return snapshot
 
 
 def _validate_render_source(input_path: str, clip_start: float, clip_end: float) -> Path:

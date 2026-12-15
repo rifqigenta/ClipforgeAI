@@ -10,6 +10,7 @@ from fastapi import HTTPException
 import app.main as main
 from app.services.job_manager import (
     InProcessJobManager,
+    JobCancelled,
     JobManagerStopped,
     JobQueueFull,
 )
@@ -52,6 +53,7 @@ class JobManagerTests(unittest.TestCase):
         self.assertIsNotNone(completed["started_at"])
         self.assertIsNotNone(completed["completed_at"])
         self.assertEqual(completed["output_filename"], "finished.mp4")
+        self.assertNotIn("stage", completed)
         self.assertNotIn("private", str(completed))
         self.assertNotIn("error", completed)
 
@@ -77,6 +79,7 @@ class JobManagerTests(unittest.TestCase):
         self.assertEqual(failed["error"], "Job failed.")
         self.assertNotIn("private", str(failed))
         self.assertNotIn("output_filename", failed)
+        self.assertNotIn("stage", failed)
         self.assertIsNotNone(failed["started_at"])
 
     def test_failed_job_log_records_event_without_exception_details(self):
@@ -280,6 +283,79 @@ class JobManagerTests(unittest.TestCase):
             manager.submit(lambda: "after-worker-exit.mp4")
         manager.shutdown()
 
+    def test_controlled_job_can_be_cancelled_while_waiting_without_running_worker_body(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        blocker = self.manager.submit(lambda: (started.set(), release.wait(2), "blocker.mp4")[-1])
+        self.assertTrue(started.wait(1))
+        ran = threading.Event()
+        reservation = self.manager.reserve()
+        queued = self.manager.submit_controlled_reserved(
+            reservation,
+            lambda control: (ran.set(), "unexpected.mp4")[-1],
+        )
+        self.assertEqual(self.manager.cancel(queued["job_id"]), "accepted")
+        self.assertEqual(self.manager.get(queued["job_id"])["status"], "cancelled")
+        release.set()
+        wait_for_status(self.manager, blocker["job_id"], {"completed"})
+        time.sleep(0.03)
+        self.assertFalse(ran.is_set())
+
+    def test_controlled_job_cancellation_is_terminal_and_stage_updates_cannot_overwrite_it(self):
+        started = threading.Event()
+        finished = threading.Event()
+
+        def operation(control):
+            started.set()
+            control.cancel_event.wait(1)
+            finished.set()
+            control.raise_if_cancelled()
+            return "late.mp4"
+
+        reservation = self.manager.reserve()
+        submitted = self.manager.submit_controlled_reserved(reservation, operation)
+        self.assertTrue(started.wait(1))
+        self.assertEqual(self.manager.cancel(submitted["job_id"]), "accepted")
+        cancelled = wait_for_status(self.manager, submitted["job_id"], {"cancelled"})
+        self.assertEqual(cancelled["stage"], "cancelled")
+        self.assertNotIn("output_filename", cancelled)
+        self.assertTrue(finished.is_set())
+        self.assertEqual(self.manager.cancel(submitted["job_id"]), "rejected")
+
+    def test_controlled_job_commit_rejects_late_cancellation(self):
+        committing = threading.Event()
+        finish = threading.Event()
+
+        def operation(control):
+            self.assertTrue(control.begin_commit())
+            committing.set()
+            finish.wait(1)
+            return "committed.mp4"
+
+        reservation = self.manager.reserve()
+        submitted = self.manager.submit_controlled_reserved(reservation, operation)
+        self.assertTrue(committing.wait(1))
+        self.assertEqual(self.manager.cancel(submitted["job_id"]), "rejected")
+        finish.set()
+        completed = wait_for_status(self.manager, submitted["job_id"], {"completed"})
+        self.assertEqual(completed["output_filename"], "committed.mp4")
+
+    def test_shutdown_signals_active_controlled_job(self):
+        started = threading.Event()
+
+        def operation(control):
+            started.set()
+            control.cancel_event.wait(1)
+            control.raise_if_cancelled()
+            return "unexpected.mp4"
+
+        reservation = self.manager.reserve()
+        submitted = self.manager.submit_controlled_reserved(reservation, operation)
+        self.assertTrue(started.wait(1))
+        self.manager.shutdown()
+        self.assertEqual(self.manager.get(submitted["job_id"])["status"], "cancelled")
+
 
 class MediaResourceLimiterTests(unittest.TestCase):
     def test_permit_is_released_when_operation_raises(self):
@@ -299,6 +375,29 @@ class MediaResourceLimiterTests(unittest.TestCase):
         self.assertTrue(acquired.wait(1))
         thread.join(1)
         self.assertFalse(thread.is_alive())
+
+    def test_cancellable_wait_releases_without_acquiring_after_cancellation(self):
+        limiter = MediaResourceLimiter(max_concurrent=1)
+        cancel = threading.Event()
+        entered = threading.Event()
+
+        def wait_for_permit():
+            try:
+                with limiter.acquire_cancellable(cancel, poll_interval=0.01):
+                    entered.set()
+            except Exception:
+                pass
+
+        with limiter.acquire():
+            worker = threading.Thread(target=wait_for_permit)
+            worker.start()
+            time.sleep(0.03)
+            cancel.set()
+        worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(entered.is_set())
+        with limiter.try_acquire() as acquired:
+            self.assertTrue(acquired)
 
 
 class SharedMediaRouteLimiterTests(unittest.TestCase):
