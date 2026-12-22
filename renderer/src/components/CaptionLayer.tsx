@@ -35,6 +35,19 @@ const CaptionLine: React.FC<{
     ? interpolate(localFrame, [0, Math.max(1, Math.round(fps * 0.2))], [16, 0], {extrapolateRight: 'clamp'})
     : 0;
   const nowSeconds = frame / fps + cue.start;
+  const widthUnits = [...cue.text].reduce((total, character) => {
+    if (/\s/.test(character)) return total + 0.32;
+    if (/[\u2e80-\u9fff\uf900-\ufaff]/.test(character)) return total + 1;
+    return total + 0.56;
+  }, 0);
+  let fittedFontSize = 16;
+  for (let size = 54; size >= 16; size -= 1) {
+    const estimatedLines = Math.max(1, Math.ceil((widthUnits * size) / 552));
+    if (estimatedLines * size * 1.12 + 24 <= 250) {
+      fittedFontSize = size;
+      break;
+    }
+  }
 
   return (
     <div style={{
@@ -44,14 +57,20 @@ const CaptionLine: React.FC<{
       fontWeight: typography.weight,
       letterSpacing: typography.letterSpacing,
       color: typography.color,
-      fontSize: configuration.captions.typography_preset === 'luxury_serif' ? 50 : 54,
-      lineHeight: 1.15,
+      fontSize: Math.min(fittedFontSize, configuration.captions.typography_preset === 'luxury_serif' ? 50 : 54),
+      lineHeight: 1.12,
       textAlign: 'center',
       textShadow: '0 3px 16px rgba(0,0,0,0.85)',
       padding: '12px 24px',
+      width: '100%',
       maxWidth: 600,
+      height: '100%',
+      maxHeight: '100%',
+      boxSizing: 'border-box',
+      overflow: 'hidden',
       margin: '0 auto',
       overflowWrap: 'anywhere',
+      wordBreak: 'break-word',
       background: configuration.captions.typography_preset === 'bold_sans' ? 'rgba(0,0,0,0.26)' : 'transparent',
       borderRadius: 16,
     }}>
@@ -61,6 +80,9 @@ const CaptionLine: React.FC<{
         return <span key={`${index}-${word.start}`} style={{
           color: emphasized ? typography.accent : typography.color,
           display: 'inline-block',
+          maxWidth: '100%',
+          overflowWrap: 'anywhere',
+          wordBreak: 'break-word',
           transform: active && animation === 'word_pop' ? 'scale(1.08)' : 'scale(1)',
           transition: 'none',
           marginRight: '0.23em',
@@ -77,7 +99,7 @@ export const CaptionLayer: React.FC<{cues: CaptionCue[]; configuration: EditingC
     {cues.filter((cue) => cue.start < durationInFrames / fps && cue.end > 0).map((cue, index) => {
       const from = Math.max(0, Math.floor(cue.start * fps));
       const duration = Math.max(1, Math.min(durationInFrames - from, Math.ceil((cue.end - cue.start) * fps)));
-      return <div key={`${index}-${cue.start}`} style={{position: 'absolute', left: 0, right: 0, top: 0}}>
+      return <div key={`${index}-${cue.start}`} style={{position: 'absolute', left: 0, right: 0, top: 0, bottom: 0}}>
         <Sequence from={from} durationInFrames={duration} premountFor={0}>
           <CaptionLine cue={cue} configuration={configuration} fps={fps}/>
         </Sequence>

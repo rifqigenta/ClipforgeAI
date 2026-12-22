@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, formatApiError, isSupportedVideo, ApiError } from "./api";
-import type { Clip, HighlightCandidate, HighlightResult, Job, JobStatus, SubtitleSettings, Transcription, UploadedMedia, YouTubeAccount, YouTubeSourceIntake, YouTubeUploadDetails } from "./types";
+import type { Clip, HighlightCandidate, HighlightResult, Job, JobStatus, ManagedSource, SourceTechnicalInfo, SubtitleSettings, Transcription, TranscriptionJob, UploadedMedia, YouTubeAccount, YouTubeUploadDetails } from "./types";
 import { AssetLibrary, EditingStudio } from "./EditingStudio";
 
 const JOB_STORAGE_KEY = "clipforge.jobs.v1";
+const TRANSCRIPTION_POLL_INITIAL_MS = 2500;
+const TRANSCRIPTION_POLL_MAX_MS = 15000;
+const TRANSCRIPTION_POLL_MAX_DURATION_MS = 6 * 60 * 60 * 1000;
+const TRANSCRIPTION_MAX_POLL_ERRORS = 5;
 const TEMPLATE_DEFAULTS = {
   template_id: "clean" as const,
   font_size: 48,
@@ -35,6 +39,10 @@ export function formatTime(seconds: number): string {
   return hours > 0
     ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`
     : `${minutes}:${String(remainder).padStart(2, "0")}`;
+}
+
+function waitForNextTranscriptionPoll(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
 }
 
 export function normalizeYouTubeUrl(value: string): string | null {
@@ -111,11 +119,18 @@ function Icon({ name }: { name: "grid" | "film" | "wave" | "spark" | "folder" | 
 
 export default function App() {
   const [media, setMedia] = useState<UploadedMedia | null>(null);
+  const [managedSources, setManagedSources] = useState<ManagedSource[]>([]);
+  const [sourceInfo, setSourceInfo] = useState<SourceTechnicalInfo | null>(null);
   const [selectedFileName, setSelectedFileName] = useState("");
   const [uploadState, setUploadState] = useState<"idle" | "uploading">("idle");
   const [uploadError, setUploadError] = useState("");
   const [transcription, setTranscription] = useState<Transcription | null>(null);
   const [transcribing, setTranscribing] = useState(false);
+  const transcriptionInFlightRef = useRef(false);
+  const sourceGenerationRef = useRef(0);
+  const [transcriptionJobId, setTranscriptionJobId] = useState<string | null>(null);
+  const [transcriptionJobStatus, setTranscriptionJobStatus] = useState<TranscriptionJob["status"] | null>(null);
+  const [transcriptionJobStage, setTranscriptionJobStage] = useState("");
   const [transcriptError, setTranscriptError] = useState("");
   const [highlights, setHighlights] = useState<HighlightResult | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
@@ -138,8 +153,12 @@ export default function App() {
   const [previewErrors, setPreviewErrors] = useState<Record<string, boolean>>({});
   const [notice, setNotice] = useState("");
   const [youtubeUrl, setYoutubeUrl] = useState("");
-  const [youtubeSourceState, setYoutubeSourceState] = useState<"idle" | "validating" | "retrieving_metadata" | "unsupported_source" | "unavailable" | "failed">("idle");
-  const [youtubeSource, setYoutubeSource] = useState<YouTubeSourceIntake | null>(null);
+  const [mediaUrl, setMediaUrl] = useState("");
+  const [mediaUrlState, setMediaUrlState] = useState<"idle" | "downloading">("idle");
+  const [mediaUrlError, setMediaUrlError] = useState("");
+  const [youtubeSourceState, setYoutubeSourceState] = useState<"idle" | "validating" | "downloading" | "failed">("idle");
+  const [youtubeSource, setYoutubeSource] = useState<ManagedSource | null>(null);
+  const [confirmYouTubeRights, setConfirmYouTubeRights] = useState(false);
   const [youtubeSourceError, setYoutubeSourceError] = useState("");
   const [youtubeAccount, setYoutubeAccount] = useState<YouTubeAccount | null>(null);
   const [youtubeAccountError, setYoutubeAccountError] = useState("");
@@ -168,6 +187,25 @@ export default function App() {
     }
   }, []);
 
+  const refreshManagedSources = useCallback(async () => {
+    try { setManagedSources(await api.listManagedSources()); } catch { /* source catalog is shown after successful imports */ }
+  }, []);
+
+  const beginSourceSession = () => {
+    sourceGenerationRef.current += 1;
+    setMedia(null);
+    setTranscription(null);
+    setTranscribing(false);
+    setTranscriptionJobId(null);
+    setTranscriptionJobStatus(null);
+    setTranscriptionJobStage("");
+    setTranscriptError("");
+    setHighlights(null);
+    setSelectedCandidate(null);
+    setHighlightError("");
+    return sourceGenerationRef.current;
+  };
+
   const loadMoreClips = async () => {
     setLoadingMoreClips(true);
     try {
@@ -183,7 +221,20 @@ export default function App() {
   };
 
   useEffect(() => { void refreshClips(); }, [refreshClips]);
+  useEffect(() => { void refreshManagedSources(); }, [refreshManagedSources]);
   useEffect(() => { void refreshYouTubeAccount(); }, [refreshYouTubeAccount]);
+  useEffect(() => {
+    let current = true;
+    setSourceInfo(null);
+    if (media?.input_path) {
+      void api.getSourceInfo(media.input_path).then((result) => {
+        if (current) setSourceInfo(result);
+      }).catch(() => {
+        if (current) setSourceInfo(null);
+      });
+    }
+    return () => { current = false; };
+  }, [media?.input_path]);
   useEffect(() => {
     try { sessionStorage.setItem(JOB_STORAGE_KEY, JSON.stringify(jobs)); } catch { /* storage can be disabled */ }
   }, [jobs]);
@@ -221,13 +272,10 @@ export default function App() {
   }, [activeJobIds.join(","), refreshClips]);
 
   const importFile = async (file: File) => {
+    const generation = beginSourceSession();
     setUploadError("");
     setNotice("");
     setSelectedFileName(file.name);
-    setMedia(null);
-    setTranscription(null);
-    setHighlights(null);
-    setSelectedCandidate(null);
     if (!isSupportedVideo(file)) {
       setUploadError("Choose a video in MP4, MOV, MKV, WebM, AVI, or M4V format.");
       return;
@@ -239,7 +287,9 @@ export default function App() {
     setUploadState("uploading");
     try {
       const uploaded = await api.uploadMedia(file);
+      if (generation !== sourceGenerationRef.current) return;
       setMedia(uploaded);
+      await refreshManagedSources();
       setNotice("Video imported and validated. It is stored in your local media workspace.");
     } catch (error) {
       setUploadError(formatApiError(error));
@@ -259,30 +309,125 @@ export default function App() {
       return;
     }
     setYoutubeUrl(normalized);
-    setYoutubeSourceState("retrieving_metadata");
+    if (!confirmYouTubeRights) {
+      setYoutubeSourceState("failed");
+      setYoutubeSourceError("Confirm that you own this video or have permission to download and process it.");
+      return;
+    }
+    const generation = beginSourceSession();
+    setYoutubeSourceState("downloading");
     try {
-      const result = await api.inspectYouTubeSource(normalized);
+      const result = await api.acquireYouTubeSource(normalized, true);
+      if (generation !== sourceGenerationRef.current) return;
       setYoutubeSource(result);
-      setYoutubeSourceState(result.status === "metadata_retrieved" ? "unsupported_source" : "unavailable");
+      setYoutubeSourceState("idle");
+      setMedia({ input_path: result.filename, size_bytes: result.size_bytes });
+      setSelectedFileName(result.title);
+      setNotice("YouTube video downloaded, validated, and added to managed source media.");
+      await refreshManagedSources();
     } catch (error) {
       setYoutubeSourceState("failed");
       setYoutubeSourceError(formatApiError(error));
     }
   };
 
+  const downloadMediaUrl = async () => {
+    setMediaUrlError("");
+    setNotice("");
+    const generation = beginSourceSession();
+    setMediaUrlState("downloading");
+    try {
+      const source = await api.downloadMediaUrl(mediaUrl.trim());
+      if (generation !== sourceGenerationRef.current) return;
+      setMedia({ input_path: source.filename, size_bytes: source.size_bytes });
+      setSelectedFileName(source.title);
+      setNotice("Video downloaded, validated, and added to managed source media.");
+      await refreshManagedSources();
+    } catch (error) {
+      setMediaUrlError(formatApiError(error));
+    } finally {
+      setMediaUrlState("idle");
+    }
+  };
+
+  const waitForTranscription = async (jobId: string, generation: number): Promise<Transcription> => {
+    const pollStartedAt = Date.now();
+    let pollDelay = TRANSCRIPTION_POLL_INITIAL_MS;
+    let consecutiveErrors = 0;
+    while (Date.now() - pollStartedAt < TRANSCRIPTION_POLL_MAX_DURATION_MS) {
+      let job: TranscriptionJob;
+      try {
+        job = await api.getTranscriptionJob(jobId);
+        consecutiveErrors = 0;
+      } catch (error) {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= TRANSCRIPTION_MAX_POLL_ERRORS) {
+          throw new Error(`Could not check transcription status after ${consecutiveErrors} attempts. ${formatApiError(error)}`);
+        }
+        await waitForNextTranscriptionPoll(pollDelay);
+        pollDelay = Math.min(TRANSCRIPTION_POLL_MAX_MS, pollDelay * 2);
+        continue;
+      }
+
+      if (generation === sourceGenerationRef.current) {
+        setTranscriptionJobStatus(job.status);
+        setTranscriptionJobStage(job.stage ?? "");
+      }
+      if (job.status === "failed") throw new Error(job.error || "Transcription failed.");
+      if (job.status === "cancelled") throw new Error("Transcription was cancelled.");
+      if (job.status === "completed") return api.getTranscriptionResult(jobId);
+
+      await waitForNextTranscriptionPoll(pollDelay);
+      pollDelay = Math.min(TRANSCRIPTION_POLL_MAX_MS, pollDelay * 1.5);
+    }
+    throw new Error("Status checks paused after six hours. The backend job may still be running; resume status checks to reconnect.");
+  };
+
   const runTranscription = async () => {
-    if (!media) return;
+    if (!media || transcriptionInFlightRef.current) return;
+    if (transcriptionJobId && (transcriptionJobStatus === "queued" || transcriptionJobStatus === "running")) return;
+    const generation = sourceGenerationRef.current;
+    const sourcePath = media.input_path;
+    transcriptionInFlightRef.current = true;
     setTranscribing(true);
     setTranscriptError("");
     setHighlights(null);
     setSelectedCandidate(null);
     try {
-      const result = await api.transcribe(media.input_path);
+      const job = await api.startTranscription(sourcePath);
+      if (generation !== sourceGenerationRef.current) return;
+      setTranscriptionJobId(job.job_id);
+      setTranscriptionJobStatus(job.status);
+      setTranscriptionJobStage(job.stage ?? "");
+      const result = await waitForTranscription(job.job_id, generation);
+      if (generation !== sourceGenerationRef.current) return;
       setTranscription(result);
       setNotice("Transcription is ready for review.");
     } catch (error) {
       setTranscriptError(formatApiError(error));
     } finally {
+      transcriptionInFlightRef.current = false;
+      setTranscribing(false);
+    }
+  };
+
+  const resumeTranscription = async () => {
+    if (!transcriptionJobId || transcriptionInFlightRef.current) return;
+    const generation = sourceGenerationRef.current;
+    transcriptionInFlightRef.current = true;
+    setTranscribing(true);
+    setTranscriptError("");
+    try {
+      const result = transcriptionJobStatus === "completed"
+        ? await api.getTranscriptionResult(transcriptionJobId)
+        : await waitForTranscription(transcriptionJobId, generation);
+      if (generation !== sourceGenerationRef.current) return;
+      setTranscription(result);
+      setNotice("Transcription is ready for review.");
+    } catch (error) {
+      setTranscriptError(formatApiError(error));
+    } finally {
+      transcriptionInFlightRef.current = false;
       setTranscribing(false);
     }
   };
@@ -387,19 +532,33 @@ export default function App() {
             {media && <span className="ready-check"><Icon name="check"/></span>}
           </div>
           <div className="youtube-source-panel">
-            <div><b>Or inspect a YouTube link</b><p>Metadata lookup only. ClipForge cannot acquire a source video file through the official YouTube API.</p></div>
-            <div className="youtube-source-form"><label htmlFor="youtube-source-url">YouTube video URL</label><div><input id="youtube-source-url" type="url" inputMode="url" placeholder="https://www.youtube.com/watch?v=…" value={youtubeUrl} onChange={(event) => setYoutubeUrl(event.target.value)} disabled={youtubeSourceState === "retrieving_metadata"}/><button className="button button-secondary" type="button" onClick={() => void inspectYouTubeUrl()} disabled={youtubeSourceState === "retrieving_metadata"}>{youtubeSourceState === "retrieving_metadata" ? <><span className="spinner small"/> Retrieving…</> : "Inspect link"}</button></div></div>
+            <div><b>Acquire an authorized YouTube video</b><p>ClipForge attempts an unauthenticated download only when YouTube makes a video file accessible. Login, cookies, DRM, and access restriction bypasses are not used.</p></div>
+            <div className="youtube-source-form"><label htmlFor="youtube-source-url">YouTube video URL</label><div><input id="youtube-source-url" type="url" inputMode="url" placeholder="https://www.youtube.com/watch?v=…" value={youtubeUrl} onChange={(event) => setYoutubeUrl(event.target.value)} disabled={youtubeSourceState === "downloading"}/><button className="button button-secondary" type="button" onClick={() => void inspectYouTubeUrl()} disabled={youtubeSourceState === "downloading" || !confirmYouTubeRights}>{youtubeSourceState === "downloading" ? <><span className="spinner small"/> Downloading…</> : "Acquire YouTube video"}</button></div></div>
+            <label className="youtube-confirm"><input type="checkbox" checked={confirmYouTubeRights} onChange={(event) => setConfirmYouTubeRights(event.target.checked)}/> I own this video or have permission to download and process it.</label>
             {youtubeSourceError && <p className="inline-error" role="alert">{youtubeSourceError}</p>}
-            {youtubeSource && <div className={`youtube-source-result ${youtubeSourceState}`} role="status">
-              {youtubeSource.metadata && <div><b>{youtubeSource.metadata.title}</b><span>{youtubeSource.metadata.channel_title || "YouTube video"}{youtubeSource.metadata.duration ? ` · ${youtubeSource.metadata.duration}` : ""}</span></div>}
-              <p>{youtubeSource.message}</p>
-              {youtubeSource.acquisition_status === "unsupported_source" && <span className="youtube-source-state">Source acquisition unsupported · use local upload for transcription</span>}
+            {youtubeSourceState === "downloading" && <p role="status" className="download-progress">Checking availability, downloading, and validating the video locally…</p>}
+            {youtubeSource && <div className="youtube-source-result completed" role="status">
+              <div><b>{youtubeSource.title}</b><span>{formatBytes(youtubeSource.size_bytes)} · {youtubeSource.duration_seconds ? formatTime(youtubeSource.duration_seconds) : "duration unknown"}</span></div>
+              <p>Downloaded and registered in Managed Source Media. The source is selected and ready for transcription.</p>
             </div>}
             {youtubeSourceState === "validating" && <span className="hint-text" role="status">Validating the supported YouTube URL…</span>}
           </div>
+          <div className="youtube-source-panel direct-download-panel">
+            <div><b>Download an authorized video file</b><p>Paste a direct HTTPS link to a video file that its source allows you to download.</p></div>
+            <div className="youtube-source-form"><label htmlFor="direct-media-url">Direct video file URL</label><div><input id="direct-media-url" type="url" inputMode="url" placeholder="https://example.com/video.mp4" value={mediaUrl} onChange={(event) => setMediaUrl(event.target.value)} disabled={mediaUrlState === "downloading"}/><button className="button button-secondary" type="button" onClick={() => void downloadMediaUrl()} disabled={mediaUrlState === "downloading" || !mediaUrl.trim()}>{mediaUrlState === "downloading" ? <><span className="spinner small"/> Downloading…</> : "Download video"}</button></div></div>
+            {mediaUrlState === "downloading" && <p role="status" className="download-progress">Downloading and validating video on this machine…</p>}
+            {mediaUrlError && <p className="inline-error" role="alert">{mediaUrlError}</p>}
+          </div>
+          {managedSources.length > 0 && <div className="managed-source-list" aria-label="Managed source media"><b>Managed source media</b>{managedSources.map((source) => <button type="button" key={source.filename} className={`managed-source-row${media?.input_path === source.filename ? " selected" : ""}`} onClick={() => { beginSourceSession(); setMedia({ input_path: source.filename, size_bytes: source.size_bytes }); setSelectedFileName(source.title); setNotice("Managed source selected and ready to process."); }}><span><strong>{source.title}</strong><small>{source.duration_seconds ? `${formatTime(source.duration_seconds)} · ` : ""}{formatBytes(source.size_bytes)} · imported {new Date(source.imported_at).toLocaleString()}</small></span><span>{media?.input_path === source.filename ? "Selected" : "Use source"}</span></button>)}</div>}
           {uploadError && <p className="inline-error" role="alert">{uploadError}</p>}
-          {media && <div className="source-bar"><span className="source-dot"/><span>Source ready</span><code>{media.input_path}</code><span className="source-size">{formatBytes(media.size_bytes)}</span><button className="text-button" onClick={() => { setMedia(null); setSelectedFileName(""); setTranscription(null); setHighlights(null); setSelectedCandidate(null); setUploadError(""); setNotice("Choose another video to start a new session."); }}>Change video</button></div>}
-          {media && <div className="action-row"><button className="button button-primary" onClick={() => void runTranscription()} disabled={transcribing}>{transcribing ? <span className="spinner small"/> : <Icon name="wave"/>}{transcribing ? "Transcribing locally…" : transcription ? "Run transcription again" : "Transcribe video"}<span className="button-arrow">→</span></button><span className="action-hint">First transcription may download the selected Whisper model. It runs locally.</span></div>}
+          {media && <div className="source-bar"><span className="source-dot"/><span>Source ready</span><code>{media.input_path}</code><span className="source-size">{formatBytes(media.size_bytes)}</span>{sourceInfo && <span className="source-quality" title="Measured from the managed original media">Original source · {sourceInfo.width && sourceInfo.height ? `${sourceInfo.width}×${sourceInfo.height}` : "resolution unavailable"}{sourceInfo.video_codec ? ` · ${sourceInfo.video_codec.toUpperCase()}` : ""}{sourceInfo.audio_codec ? ` / ${sourceInfo.audio_codec.toUpperCase()}` : ""}{sourceInfo.bitrate ? ` · ${(sourceInfo.bitrate / 1_000_000).toFixed(1)} Mbps` : ""}</span>}<button className="text-button" onClick={() => { beginSourceSession(); setSelectedFileName(""); setUploadError(""); setNotice("Choose another video to start a new session."); }}>Change video</button></div>}
+          {media && <div className="action-row"><button className="button button-primary" onClick={() => void runTranscription()} disabled={transcribing || (transcriptionJobStatus === "queued" || transcriptionJobStatus === "running")}>{transcribing ? <span className="spinner small"/> : <Icon name="wave"/>}{transcribing ? "Transcription job running…" : transcription ? "Run transcription again" : "Transcribe video"}<span className="button-arrow">→</span></button><span className="action-hint">Whisper runs in the local background. Long videos can take a while; this page can keep checking status.</span></div>}
+          {transcriptionJobStatus && <div className={`transcription-job-status transcription-${transcriptionJobStatus}`} role="status">
+            <b>{transcriptionJobStatus === "queued" ? "Transcription queued" : transcriptionJobStatus === "running" ? "Transcription running locally" : transcriptionJobStatus === "completed" ? "Transcription completed" : transcriptionJobStatus === "cancelled" ? "Transcription cancelled" : "Transcription failed"}</b>
+            {transcriptionJobStatus === "queued" && <span>Waiting for the local media worker.</span>}
+            {transcriptionJobStatus === "running" && <span>{transcriptionJobStage === "waiting_for_media" ? "Waiting for the media resource permit." : "Processing audio with Whisper on CPU. No percentage estimate is available."}</span>}
+            {transcriptionJobId && !transcribing && (transcriptionJobStatus === "queued" || transcriptionJobStatus === "running" || transcriptionJobStatus === "completed") && <button className="text-button" type="button" onClick={() => void resumeTranscription()}>{transcriptionJobStatus === "completed" ? "Load completed transcript" : "Resume status checks"}</button>}
+          </div>}
           {transcriptError && <p className="inline-error" role="alert">{transcriptError}</p>}
         </section>
 

@@ -270,7 +270,17 @@ def prepare_subtitles(
         else:
             if isinstance(raw_words, list) and raw_words:
                 warnings["word_timestamps_unusable"] += 1
-            cues.append(_Cue(visible_start - clip_start, visible_end - clip_start, text, []))
+            chunks = _split_caption_text(text)
+            if len(chunks) > 1:
+                warnings["long_segment_split_for_layout"] += 1
+            total_chars = sum(len(chunk) for chunk in chunks)
+            elapsed_chars = 0
+            visible_duration = visible_end - visible_start
+            for chunk in chunks:
+                chunk_start = visible_start + visible_duration * elapsed_chars / total_chars
+                elapsed_chars += len(chunk)
+                chunk_end = visible_start + visible_duration * elapsed_chars / total_chars
+                cues.append(_Cue(chunk_start - clip_start, chunk_end - clip_start, chunk, []))
 
     cues.sort(key=lambda cue: (cue.start, cue.end, cue.text))
     for index in range(len(cues) - 1):
@@ -332,7 +342,8 @@ def render_ass(
         f"{style.margin_horizontal},{style.margin_horizontal},{style.margin_vertical},1"
     )
     lines = [
-        "[Script Info]", "ScriptType: v4.00+", "PlayResX: 720", "PlayResY: 1280", "WrapStyle: 2", "",
+        # Smart wrapping keeps cues within the renderer's configured safe margins.
+        "[Script Info]", "ScriptType: v4.00+", "PlayResX: 720", "PlayResY: 1280", "WrapStyle: 0", "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         style_line, "", "[Events]",
@@ -348,6 +359,9 @@ def render_ass(
         lines.append(line)
 
     for cue in document.cues:
+        caption_size = _fit_ass_caption_size(cue.text, style)
+        line_capacity = _ass_line_capacity(style, caption_size)
+        font_override = f"{{\\fs{caption_size}}}" if caption_size != style.font_size else ""
         if template_id == "highlight" and cue.words:
             for index, word in enumerate(cue.words):
                 end = word.end
@@ -360,12 +374,12 @@ def render_ass(
                 end = min(end, cue.end)
                 if end <= word.start or round(end * 100) <= round(word.start * 100):
                     continue
-                text = _highlight_text(cue.text, word, primary, active, bold)
+                text = font_override + _highlight_text(cue.text, word, primary, active, bold, line_capacity)
                 append(_dialogue(word.start, end, text))
         else:
             if round(cue.end * 100) <= round(cue.start * 100):
                 continue
-            append(_dialogue(cue.start, cue.end, _escape_ass_text(cue.text)))
+            append(_dialogue(cue.start, cue.end, font_override + _wrap_ass_text(cue.text, line_capacity)))
     return "\n".join(lines) + "\n"
 
 
@@ -474,6 +488,26 @@ def _group_words(text: str, words: list[_Word]) -> list[_Cue]:
     ]
 
 
+def _split_caption_text(text: str) -> list[str]:
+    """Bound one subtitle cue while preserving every character and whitespace."""
+    chunks: list[str] = []
+    current = ""
+    for token in re.findall(r"\s+|\S+", text):
+        while len(token) > MAX_CAPTION_CHARS:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(token[:MAX_CAPTION_CHARS])
+            token = token[MAX_CAPTION_CHARS:]
+        if current and len(current) + len(token) > MAX_CAPTION_CHARS:
+            chunks.append(current)
+            current = ""
+        current += token
+    if current:
+        chunks.append(current)
+    return chunks or [text]
+
+
 def _to_srt(cues: list[_Cue]) -> str:
     blocks = []
     for index, cue in enumerate(cues, start=1):
@@ -510,17 +544,87 @@ def _dialogue(start: float, end: float, text: str) -> str:
     return f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Default,,0,0,0,,{text}"
 
 
-def _highlight_text(text: str, word: _Word, base_color: str, active_color: str, bold: bool) -> str:
-    before = _escape_ass_text(text[:word.char_start])
-    active = _escape_ass_text(text[word.char_start:word.char_end])
-    after = _escape_ass_text(text[word.char_end:])
+def _highlight_text(
+    text: str, word: _Word, base_color: str, active_color: str, bold: bool,
+    max_line_units: float = MAX_CAPTION_CHARS,
+) -> str:
     base_bold = 1 if bold else 0
-    return f"{before}{{\\c{active_color}&\\b1}}{active}{{\\c{base_color}&\\b{base_bold}}}{after}"
+    output: list[str] = []
+    line_width = 0.0
+    active = False
+    for index, character in enumerate(text):
+        if index == word.char_start:
+            output.append(f"{{\\c{active_color}&\\b1}}")
+            active = True
+        if index == word.char_end and active:
+            output.append(f"{{\\c{base_color}&\\b{base_bold}}}")
+            active = False
+        if character in "\r\n":
+            output.append(r"\N")
+            line_width = 0.0
+            continue
+        character_width = _ass_char_width(character)
+        if line_width and line_width + character_width > max_line_units:
+            output.append(r"\N")
+            line_width = 0.0
+            if character.isspace():
+                continue
+        output.append(_escape_ass_text(character))
+        line_width += character_width
+    if active:
+        output.append(f"{{\\c{base_color}&\\b{base_bold}}}")
+    return "".join(output)
 
 
 def _escape_ass_text(text: str) -> str:
     text = text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
     return text.replace("\r\n", "\\N").replace("\n", "\\N").replace("\r", "\\N")
+
+
+def _ass_char_width(character: str) -> float:
+    if character.isspace():
+        return 0.32
+    if re.match(r"[\u2e80-\u9fff\uf900-\ufaff]", character):
+        return 1.0
+    return 0.56
+
+
+def _ass_line_capacity(settings: SubtitleTemplateSettings, font_size: int | None = None) -> float:
+    available_pixels = 720 - 2 * settings.margin_horizontal - 2 * settings.outline_width
+    return max(4.0, available_pixels / (font_size or settings.font_size))
+
+
+def _fit_ass_caption_size(text: str, settings: SubtitleTemplateSettings) -> int:
+    available_height = 1280 - 2 * settings.margin_vertical - 2 * settings.outline_width - 24
+    for size in range(settings.font_size, 15, -1):
+        capacity = _ass_line_capacity(settings, size)
+        line_count = _wrap_ass_text(text, capacity).count(r"\N") + 1
+        if line_count * size * 1.2 <= available_height:
+            return size
+    return 16
+
+
+def _wrap_ass_text(text: str, max_line_units: float = MAX_CAPTION_CHARS) -> str:
+    """Hard-wrap proportional Latin/CJK text within the configured ASS safe width."""
+    lines: list[str] = []
+    line: list[str] = []
+    width = 0.0
+    for character in text:
+        if character in "\r\n":
+            lines.append("".join(line))
+            line, width = [], 0.0
+            continue
+        character_width = _ass_char_width(character)
+        if line and width + character_width > max_line_units:
+            lines.append("".join(line).rstrip())
+            line, width = [], 0.0
+            if character.isspace():
+                continue
+        line.append(character)
+        width += character_width
+    if line or not lines:
+        lines.append("".join(line))
+    return _escape_ass_text("\n".join(lines))
 
 
 def _ass_color(color: str, alpha: int = 0) -> str:

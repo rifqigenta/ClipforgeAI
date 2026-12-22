@@ -294,6 +294,26 @@ class YouTubeAPITests(unittest.TestCase):
         self.assertEqual(response.json()["acquisition_status"], "unsupported_source")
         self.assertEqual(response.json()["metadata"]["title"], "Episode")
 
+    def test_acquisition_requires_rights_confirmation_and_valid_youtube_url(self):
+        with patch.object(main, "acquire_youtube_video") as acquire, TestClient(main.app) as client:
+            no_confirmation = client.post("/youtube/acquire", json={"url": f"https://youtu.be/{VIDEO_ID}", "confirm_rights": False})
+            invalid_url = client.post("/youtube/acquire", json={"url": "https://evil.example/video", "confirm_rights": True})
+        self.assertEqual(no_confirmation.status_code, 422)
+        self.assertEqual(invalid_url.status_code, 422)
+        acquire.assert_not_called()
+
+    def test_acquisition_registers_download_as_managed_source(self):
+        record = {"filename": f"{'b' * 32}.mp4", "title": "Authorized", "size_bytes": 50, "source_type": "youtube_download"}
+        imported = {"filename": record["filename"], "title": "Authorized", "size_bytes": 50, "duration_seconds": 4, "source_url": f"https://www.youtube.com/watch?v={VIDEO_ID}"}
+        with patch.object(main, "acquire_youtube_video", return_value=imported) as acquire, patch.object(main.managed_media_catalog, "register", return_value=record) as register, TestClient(main.app) as client:
+            response = client.post("/youtube/acquire", json={"url": f"https://youtu.be/{VIDEO_ID}", "confirm_rights": True})
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(response.json(), record)
+        acquire.assert_called_once()
+        self.assertEqual(register.call_args.kwargs["source_type"], "youtube_download")
+        with main.media_resource_limiter.try_acquire("transcription") as available:
+            self.assertTrue(available, "YouTube source acquisition must not leave the media permit occupied.")
+
     def test_upload_requires_confirmation_and_rejects_arbitrary_output_path(self):
         body = {
             "output_filename": "../outside.mp4", "title": "Clip", "confirm_upload": True,

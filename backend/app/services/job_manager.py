@@ -69,6 +69,7 @@ class _JobRecord:
     started_at: str | None = None
     completed_at: str | None = None
     output_filename: str | None = None
+    output_required: bool = True
     error: str | None = None
     result_metadata: dict | None = None
     stage: str | None = None
@@ -201,9 +202,10 @@ class InProcessJobManager:
     def submit_controlled_reserved(
         self,
         reservation: str,
-        operation: Callable[[JobControl], str],
+        operation: Callable[[JobControl], str | None],
         error_message: str = "Job failed.",
         result_metadata: dict | None = None,
+        output_required: bool = True,
     ) -> dict:
         """Submit a job that reports stages and cooperatively supports cancellation."""
         with self._lock:
@@ -221,6 +223,7 @@ class InProcessJobManager:
                 created_at=self._now(),
                 result_metadata=deepcopy(result_metadata) if result_metadata is not None else None,
                 stage="queued",
+                output_required=output_required,
                 cancellable=True,
                 cancel_event=Event(),
             )
@@ -377,9 +380,15 @@ class InProcessJobManager:
                         else:
                             control = None
                             output_filename = operation()
-                        if not isinstance(output_filename, str) or not output_filename:
-                            raise RuntimeError("Job did not produce an output filename.")
-                        output_filename = Path(output_filename).name
+                        with self._lock:
+                            record = self._jobs.get(job_id)
+                            output_required = record.output_required if record is not None else True
+                        if output_required:
+                            if not isinstance(output_filename, str) or not output_filename:
+                                raise RuntimeError("Job did not produce an output filename.")
+                            output_filename = Path(output_filename).name
+                        elif output_filename is not None:
+                            raise RuntimeError("Job unexpectedly produced an output filename.")
                     except Exception as error:
                         cancelled = isinstance(error, JobCancelled)
                         with self._lock:

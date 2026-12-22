@@ -27,6 +27,105 @@ TOOLS_AVAILABLE = shutil.which("ffmpeg") is not None and shutil.which("ffprobe")
 
 @unittest.skipUnless(REAL_RENDER_ENABLED and TOOLS_AVAILABLE, "set CLIPFORGE_RUN_REAL_RENDER_E2E=1 with local FFmpeg and the provisioned Remotion browser")
 class EditingFastApiRemotionIntegrationTests(unittest.TestCase):
+    def test_minimal_editorial_candidate_matched_render_reaches_managed_download(self):
+        renderer = Path(__file__).resolve().parents[2] / "renderer"
+        with tempfile.TemporaryDirectory(prefix="clipforge-minimal-editorial-") as directory:
+            root = Path(directory)
+            media, clips = root / "media", root / "clips"
+            media.mkdir()
+            source = root / "minimal-source.mp4"
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x28323b:size=320x240:rate=24:duration=5", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=5", "-shortest", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", str(source)],
+                check=True, timeout=30, shell=False, capture_output=True,
+            )
+            store = main.ClipOutputStore(lambda: clips)
+            with patch.dict(os.environ, {"CLIPFORGE_MEDIA_DIR": str(media)}), \
+                    patch.object(main, "CLIPS_DIR", clips), \
+                    patch.object(main, "clip_output_store", store), \
+                    patch.object(main, "asset_library", LocalAssetLibrary(root / "library")), \
+                    patch.object(main, "RENDERER_DIR", renderer), \
+                    TestClient(main.app) as client:
+                uploaded = client.post("/media", content=source.read_bytes(), headers={"X-Filename": "minimal.mp4"})
+                self.assertEqual(uploaded.status_code, 201, uploaded.text)
+                highlights = client.post("/video/highlights", json={
+                    "duration": 5, "min_clip_duration": 2, "target_clip_duration": 3,
+                    "max_clip_duration": 4, "segments": [
+                        {"start": 0.2, "end": 1.1, "text": "A clear idea begins here."},
+                        {"start": 1.2, "end": 2.3, "text": "A second useful point follows."},
+                        {"start": 2.4, "end": 3.5, "text": "This finishes the thought."},
+                    ],
+                })
+                self.assertEqual(highlights.status_code, 200, highlights.text)
+                candidate = highlights.json()["candidates"][0]
+                base = client.post("/jobs/clips", json={
+                    "input_path": "minimal.mp4", "start": candidate["start"],
+                    "duration": candidate["duration"], "vertical": False,
+                })
+                self.assertEqual(base.status_code, 202, base.text)
+                base_id = base.json()["job_id"]
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline:
+                    base_state = client.get(f"/jobs/{base_id}").json()
+                    if base_state["status"] in {"completed", "failed", "cancelled"}:
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(base_state["status"], "completed", base_state)
+                self.assertEqual(base_state["metadata"]["kind"], "editing_base_clip")
+                self.assertEqual(base_state["metadata"]["source_input_path"], "minimal.mp4")
+                self.assertAlmostEqual(base_state["metadata"]["source_start_seconds"], candidate["start"])
+                self.assertAlmostEqual(base_state["metadata"]["duration_seconds"], candidate["duration"])
+
+                configuration = configuration_for_variant("editorial_classic").model_dump(mode="json")
+                payload = {
+                    "input_clip_filename": base_state["output_filename"],
+                    "source_start_seconds": 0,
+                    "duration_seconds": candidate["duration"],
+                    "fps": 24,
+                    "configuration": configuration,
+                    "captions": [{"text": "A safe caption stays within frame", "start": 0.2, "end": min(2.7, candidate["duration"] - 0.1), "words": []}],
+                }
+                plan = client.post("/editing/plan", json=payload)
+                self.assertEqual(plan.status_code, 200, plan.text)
+                submission = client.post("/jobs/editing", json=payload)
+                self.assertEqual(submission.status_code, 202, submission.text)
+                render_id = submission.json()["job_id"]
+                deadline = time.monotonic() + 330
+                while time.monotonic() < deadline:
+                    rendered = client.get(f"/jobs/{render_id}").json()
+                    if rendered["status"] in {"completed", "failed", "cancelled"}:
+                        break
+                    time.sleep(0.2)
+                self.assertEqual(rendered["status"], "completed", rendered)
+                self.assertEqual(rendered["metadata"]["style_family_id"], "minimal_editorial")
+                self.assertEqual(rendered["metadata"]["style_variant_id"], "editorial_classic")
+                output = clips / rendered["output_filename"]
+                self.assertTrue(store.contains(output.name))
+                preview = client.get(f"/clips/{output.name}/preview", headers={"Range": "bytes=0-99"})
+                self.assertEqual(preview.status_code, 206)
+                probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height", "-of", "json", str(output)], check=True, timeout=15, shell=False, capture_output=True, text=True)
+                facts = json.loads(probe.stdout)
+                video = next(stream for stream in facts["streams"] if stream["codec_type"] == "video")
+                self.assertEqual((video["width"], video["height"]), (720, 1280))
+                self.assertTrue(any(stream["codec_type"] == "audio" for stream in facts["streams"]))
+                frame = subprocess.run(
+                    ["ffmpeg", "-v", "error", "-ss", "1", "-i", str(output), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+                    check=True, timeout=20, shell=False, capture_output=True,
+                ).stdout
+                self.assertEqual(len(frame), 720 * 1280 * 3)
+                bright_caption_pixels = 0
+                bright_border_pixels = 0
+                for y in range(1280):
+                    for x in range(720):
+                        offset = (y * 720 + x) * 3
+                        red, green, blue = frame[offset:offset + 3]
+                        bright = red > 220 and green > 220 and blue > 220
+                        if 850 <= y <= 1160 and 32 <= x <= 688 and bright:
+                            bright_caption_pixels += 1
+                        if (x < 12 or x >= 708 or y < 12 or y >= 1268) and bright:
+                            bright_border_pixels += 1
+                self.assertGreater(bright_caption_pixels, 50, "the rendered caption should be visible in the safe lower area")
+                self.assertEqual(bright_border_pixels, 0, "bright subtitle pixels must remain inside the frame-safe border")
+
     def test_upload_director_plan_cancel_and_managed_render_lifecycle(self):
         renderer = Path(__file__).resolve().parents[2] / "renderer"
         render_duration = float(os.environ.get("CLIPFORGE_E2E_DURATION_SECONDS", "3"))

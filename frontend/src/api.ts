@@ -4,12 +4,16 @@ import type {
   EditingDecision,
   EditingConfiguration,
   EditingPlan,
+  EditingJobRequest,
   HighlightResult,
   Job,
   SubtitleSettings,
   Transcription,
+  TranscriptionJob,
   RegisteredStyleFamily,
   UploadedMedia,
+  ManagedSource,
+  SourceTechnicalInfo,
   YouTubeAccount,
   YouTubeSourceIntake,
   YouTubeUploadDetails,
@@ -54,6 +58,28 @@ function asTranscription(value: unknown): Transcription {
     && Number.isFinite(segment.start) && Number.isFinite(segment.end) && typeof segment.text === "string"
     && (segment.words === undefined || Array.isArray(segment.words)));
   return validSegments ? value as Transcription : invalidResponse("transcription");
+}
+
+function editingJobRequest(inputFilename: string, duration: number, configuration: EditingConfiguration, captions: EditingJobRequest["captions"]): EditingJobRequest {
+  return {
+    input_clip_filename: inputFilename,
+    source_start_seconds: 0,
+    duration_seconds: duration,
+    fps: 30,
+    configuration,
+    captions,
+  };
+}
+
+function asTranscriptionJob(value: unknown): TranscriptionJob {
+  const statuses = new Set(["queued", "running", "completed", "failed", "cancelled"]);
+  if (!isRecord(value) || typeof value.job_id !== "string" || !statuses.has(String(value.status))
+    || typeof value.created_at !== "string"
+    || (value.started_at !== null && typeof value.started_at !== "string")
+    || (value.completed_at !== null && typeof value.completed_at !== "string")
+    || (value.stage !== undefined && typeof value.stage !== "string")
+    || (value.error !== undefined && typeof value.error !== "string")) return invalidResponse("transcription job");
+  return value as TranscriptionJob;
 }
 
 function asHighlights(value: unknown): HighlightResult {
@@ -103,8 +129,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     try {
       const body: unknown = await response.json();
       if (typeof body === "object" && body !== null && "detail" in body) {
-        const detail = (body as { detail?: unknown }).detail;
-        message = typeof detail === "string" ? detail : message;
+        const payload = body as { detail?: unknown; fields?: unknown };
+        if (typeof payload.detail === "string") message = payload.detail;
+        if (Array.isArray(payload.fields)) {
+          const fields = payload.fields.flatMap((item) => isRecord(item) && typeof item.field === "string" && typeof item.reason === "string"
+            ? [`${item.field} (${item.reason.replaceAll("_", " ")})`]
+            : []);
+          if (fields.length) message = `${message} Fields: ${fields.join(", ")}.`;
+        }
       }
     } catch {
       // Some HTTP failures have no JSON body.
@@ -168,13 +200,13 @@ export const api = {
   },
 
   async inspectEditingPlan(inputFilename: string, duration: number, configuration: EditingConfiguration, captions: Array<{ text: string; start: number; end: number; words: Array<{ text: string; start: number; end: number }> }>, signal?: AbortSignal): Promise<EditingPlan> {
-    const value: unknown = await request("/editing/plan", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ input_clip_filename: inputFilename, source_start_seconds: 0, duration_seconds: duration, fps: 30, configuration, captions }), signal });
+    const value: unknown = await request("/editing/plan", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(editingJobRequest(inputFilename, duration, configuration, captions)), signal });
     if (!isRecord(value) || !isRecord(value.broll) || !Array.isArray(value.broll.placements) || !Array.isArray(value.broll.motion_graphics) || !isRecord(value.sound_design) || !Array.isArray(value.sound_design.layers)) return invalidResponse("editing plan");
     return value as EditingPlan;
   },
 
   async renderEditing(inputFilename: string, duration: number, configuration: EditingConfiguration, captions: Array<{ text: string; start: number; end: number; words: Array<{ text: string; start: number; end: number }> }>): Promise<Job> {
-    const value = await request<unknown>("/jobs/editing", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ input_clip_filename: inputFilename, source_start_seconds: 0, duration_seconds: duration, fps: 30, configuration, captions }) });
+    const value = await request<unknown>("/jobs/editing", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(editingJobRequest(inputFilename, duration, configuration, captions)) });
     return asJob(value);
   },
 
@@ -206,12 +238,50 @@ export const api = {
     });
   },
 
-  transcribe(inputPath: string): Promise<Transcription> {
+  async listManagedSources(): Promise<ManagedSource[]> {
+    const value: unknown = await request("/media/sources");
+    if (!isRecord(value) || !Array.isArray(value.sources) || !value.sources.every((source) => isRecord(source) && typeof source.filename === "string" && typeof source.title === "string" && typeof source.size_bytes === "number" && typeof source.imported_at === "string")) return invalidResponse("managed sources");
+    return value.sources as ManagedSource[];
+  },
+
+  async getSourceInfo(filename: string): Promise<SourceTechnicalInfo> {
+    const value: unknown = await request(`/media/${encodeURIComponent(filename)}/info`);
+    if (!isRecord(value) || value.quality_source !== "original_managed_media"
+      || !["width", "height", "bitrate", "duration_seconds"].every((key) => value[key] === null || Number.isFinite(value[key]))
+      || !["video_codec", "audio_codec"].every((key) => value[key] === null || typeof value[key] === "string")) return invalidResponse("source media properties");
+    return value as SourceTechnicalInfo;
+  },
+
+  async downloadMediaUrl(url: string): Promise<ManagedSource> {
+    const value: unknown = await request("/media/import-url", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url }) });
+    if (!isRecord(value) || typeof value.filename !== "string" || typeof value.title !== "string" || typeof value.size_bytes !== "number" || typeof value.imported_at !== "string" || value.source_type !== "direct_download") return invalidResponse("downloaded source media");
+    return value as ManagedSource;
+  },
+
+  async acquireYouTubeSource(url: string, confirmRights: boolean): Promise<ManagedSource> {
+    const value: unknown = await request("/youtube/acquire", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url, confirm_rights: confirmRights }) });
+    if (!isRecord(value) || typeof value.filename !== "string" || typeof value.title !== "string" || typeof value.size_bytes !== "number" || typeof value.imported_at !== "string" || value.source_type !== "youtube_download") return invalidResponse("YouTube source media");
+    return value as ManagedSource;
+  },
+
+  startTranscription(inputPath: string): Promise<TranscriptionJob> {
     return request<unknown>("/video/transcribe", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ input_path: inputPath }),
-    }).then(asTranscription);
+    }).then(asTranscriptionJob);
+  },
+
+  getTranscriptionJob(jobId: string): Promise<TranscriptionJob> {
+    return request<unknown>(`/video/transcribe/${encodeURIComponent(jobId)}`).then(asTranscriptionJob);
+  },
+
+  getTranscriptionResult(jobId: string): Promise<Transcription> {
+    return request<unknown>(`/video/transcribe/${encodeURIComponent(jobId)}/result`).then(asTranscription);
+  },
+
+  cancelTranscription(jobId: string): Promise<{ job_id: string; status: string }> {
+    return request<{ job_id: string; status: string }>(`/video/transcribe/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
   },
 
   analyzeHighlights(transcription: Transcription): Promise<HighlightResult> {

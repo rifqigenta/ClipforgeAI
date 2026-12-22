@@ -203,7 +203,7 @@ def _run_limited(
 
 def get_video_info(path: str) -> dict:
     output = _run(
-        ["ffprobe", "-v", "quiet", "-show_format", "-of", "json", path]
+        ["ffprobe", "-v", "quiet", "-show_format", "-show_streams", "-of", "json", path]
     )
     try:
         return json.loads(output)

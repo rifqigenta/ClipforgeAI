@@ -61,6 +61,10 @@ class RenderFailed(EditingRenderError):
     public_message = "Render failed."
 
 
+class MissingApprovedAsset(RenderFailed):
+    """An asset disappeared or lost approval after the plan was created."""
+
+
 class OutputRegistrationFailed(EditingRenderError):
     public_message = "Output registration failed."
 
@@ -120,6 +124,22 @@ def _controlled_environment(node: Path, ffprobe: Path) -> dict[str, str]:
         environment["LANG"] = "C.UTF-8"
     environment["PATH"] = os.pathsep.join(dict.fromkeys(directories))
     return environment
+
+
+def _safe_renderer_diagnostic(data: bytes) -> str:
+    """Map renderer stderr to safe diagnostics without echoing arbitrary payload text."""
+    message = data.decode("utf-8", errors="replace").casefold()
+    if "another renderer process is active" in message or "stale renderer lock" in message:
+        return "Renderer workspace is locked; check for another active renderer before retrying."
+    if "browser" in message and any(term in message for term in ("not found", "unavailable", "chromium", "remotion")):
+        return "Remotion browser runtime is unavailable; check the provisioned local browser."
+    if "ffmpeg" in message or "ffprobe" in message:
+        return "Local media tooling failed; check FFmpeg, FFprobe, and input codec support."
+    if "input media" in message or "input is unavailable" in message:
+        return "Renderer could not read its staged input media; validate the source and retry."
+    if "worker failed" in message:
+        return "Remotion worker failed; check the local browser, media tools, and source codec."
+    return "Renderer returned a nonzero exit; check local browser, media tools, codecs, and input media."
 
 
 def ensure_renderer_available(renderer_root: Path | None = None) -> tuple[Path, Path, dict[str, str]]:
@@ -390,10 +410,11 @@ def _run_renderer(
         raise RenderFailed("Renderer returned excessive output.")
     if process.returncode != 0:
         logger.warning(
-            "event=editing_renderer_failed job_id=%s exit_code=%s stderr_bytes=%d",
+            "event=editing_renderer_failed job_id=%s exit_code=%s stderr_bytes=%d diagnostic=%s",
             job_id,
             process.returncode,
             stderr.total,
+            _safe_renderer_diagnostic(bytes(stderr.data)) or "No renderer diagnostic was returned.",
         )
         raise RenderFailed("The Remotion renderer failed.")
     try:
@@ -473,7 +494,7 @@ def _stage_library_asset(
     try:
         asset, source = library.resolve_approved_path(asset_id, expected_category)
     except ValueError as error:
-        raise RenderFailed("A selected local asset is unavailable or not approved.") from error
+        raise MissingApprovedAsset("A planned local asset is unavailable or no longer approved.") from error
     if asset["file_size"] > max_bytes:
         raise RenderFailed("Selected render assets exceed the per-job staging limit.")
     asset_directory = inputs_directory / "assets"
@@ -600,7 +621,7 @@ def run_editing_render(
     if not JOB_ID_PATTERN.fullmatch(control.job_id):
         raise RenderFailed("The editing job identifier is invalid.")
     try:
-        with limiter.acquire_cancellable(control.cancel_event):
+        with limiter.acquire_cancellable(control.cancel_event, operation="editing_render"):
             control.raise_if_cancelled()
             control.set_stage("preparing_renderer")
             source = validate_source_clip(
@@ -650,25 +671,41 @@ def run_editing_render(
                 "rationale": "No optional sound-design plan supplied.",
             })
             staged_size = 0
+            available_placements = []
             for placement in broll_plan.get("placements", []):
-                asset, staged, relative_name = _stage_library_asset(library, placement["asset_id"], workspace_directories[0], {"footage"}, control, MAX_STAGED_ASSET_BYTES - staged_size)
+                try:
+                    asset, staged, relative_name = _stage_library_asset(library, placement["asset_id"], workspace_directories[0], {"footage"}, control, MAX_STAGED_ASSET_BYTES - staged_size)
+                except MissingApprovedAsset:
+                    logger.warning("event=editing_asset_skipped role=footage reason=unavailable_or_unapproved")
+                    continue
                 staged_size += staged.stat().st_size
                 if staged_size > MAX_STAGED_ASSET_BYTES:
                     raise RenderFailed("Selected render assets exceed the per-job staging limit.")
                 staged_assets[placement["asset_id"]] = (asset, staged)
                 placement["asset_file"] = relative_name
+                available_placements.append(placement)
+            broll_plan["placements"] = available_placements
             audio_layers: list[tuple[dict, Path]] = []
+            available_sound_layers = []
             for layer in sound_plan.get("layers", []):
-                asset, staged, relative_name = _stage_library_asset(
-                    library, layer["asset_id"], workspace_directories[0], {layer["role"]},
-                    control, MAX_STAGED_ASSET_BYTES - staged_size,
-                )
+                try:
+                    asset, staged, relative_name = _stage_library_asset(
+                        library, layer["asset_id"], workspace_directories[0], {layer["role"]},
+                        control, MAX_STAGED_ASSET_BYTES - staged_size,
+                    )
+                except MissingApprovedAsset:
+                    logger.warning("event=editing_asset_skipped role=%s reason=unavailable_or_unapproved", layer["role"])
+                    continue
                 staged_size += staged.stat().st_size
                 if staged_size > MAX_STAGED_ASSET_BYTES:
                     raise RenderFailed("Selected render assets exceed the per-job staging limit.")
                 staged_assets[layer["asset_id"]] = (asset, staged)
                 layer["asset_file"] = relative_name
                 audio_layers.append((layer, staged))
+                available_sound_layers.append(layer)
+            sound_plan["layers"] = available_sound_layers
+            if not available_sound_layers:
+                sound_plan["ducking"] = "none"
             plan = {
                 "schema_version": 1,
                 "configuration": request["configuration"],
@@ -722,7 +759,8 @@ def run_editing_render(
             expected_duration = request["duration_seconds"]
             if abs(output_duration - expected_duration) > max(0.12, 1 / request["fps"]):
                 raise RenderFailed("The rendered video duration does not match its plan.")
-            if audio_layers:
+            apply_source_gain = bool(result["audio_preserved"]) and float(sound_plan["source_gain"]) != 1.0
+            if audio_layers or apply_source_gain:
                 ffmpeg = _find_program("ffmpeg")
                 if ffmpeg is None:
                     raise RendererUnavailable("FFmpeg is required for local audio mixing.")

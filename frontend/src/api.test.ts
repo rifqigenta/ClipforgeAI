@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError, isSupportedVideo } from "./api";
-import type { HighlightResult, Job, Transcription } from "./types";
+import type { HighlightResult, Job, Transcription, TranscriptionJob } from "./types";
 
 const transcript: Transcription = {
   language: "id",
@@ -16,6 +16,7 @@ const highlightResult: HighlightResult = {
   candidates: [{ id: "candidate-001", rank: 1, start: 2, end: 32, duration: 30, score: 78.4, score_components: { novelty: 0.8 }, reasons: ["Distinct phrasing"], transcript_excerpt: "Ini contoh transkrip." }],
 };
 const job: Job = { job_id: "job-local-123", status: "queued", created_at: "2026-01-01T00:00:00Z", started_at: null, completed_at: null };
+const transcriptionJob: TranscriptionJob = { ...job, job_id: "transcription-local-123", status: "queued", stage: "queued" };
 
 function jsonResponse(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
@@ -35,6 +36,40 @@ describe("API contract integration", () => {
     expect(init.method).toBe("POST");
     expect(new Headers(init.headers).get("X-Filename")).toBe("Episode%20one.mp4");
     expect(init.body).toBe(file);
+  });
+
+  it("lists registered managed source media", async () => {
+    const source = { filename: "source.mp4", title: "Source", duration_seconds: 12, source_url: null, source_type: "local_upload", relative_path: "source.mp4", size_bytes: 7, imported_at: "2026-01-01T00:00:00Z" };
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ sources: [source] }));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(api.listManagedSources()).resolves.toEqual([source]);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/media/sources");
+  });
+
+  it("retrieves verified original-source quality metadata", async () => {
+    const facts = { width: 1920, height: 1080, video_codec: "h264", audio_codec: "aac", bitrate: 2500000, duration_seconds: 12, quality_source: "original_managed_media" };
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(facts));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(api.getSourceInfo("Episode one.mp4")).resolves.toEqual(facts);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/media/Episode%20one.mp4/info");
+  });
+
+  it("submits a direct media URL and validates the managed download response", async () => {
+    const source = { filename: "downloaded.mp4", title: "Video", duration_seconds: 12, source_url: "https://example.com/video.mp4", source_type: "direct_download", relative_path: "downloaded.mp4", size_bytes: 12, imported_at: "2026-01-01T00:00:00Z" };
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(source, 201));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(api.downloadMediaUrl("https://example.com/video.mp4")).resolves.toEqual(source);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/media/import-url");
+    expect(JSON.parse((fetchMock.mock.calls[0]?.[1] as RequestInit).body as string)).toEqual({ url: "https://example.com/video.mp4" });
+  });
+
+  it("acquires YouTube videos with explicit rights confirmation", async () => {
+    const source = { filename: "youtube.mp4", title: "Authorized", duration_seconds: 12, source_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", source_type: "youtube_download", relative_path: "youtube.mp4", size_bytes: 123, imported_at: "2026-01-01T00:00:00Z" };
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(source, 201));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(api.acquireYouTubeSource("https://www.youtube.com/watch?v=dQw4w9WgXcQ", true)).resolves.toEqual(source);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/youtube/acquire");
+    expect(JSON.parse((fetchMock.mock.calls[0]?.[1] as RequestInit).body as string)).toEqual({ url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", confirm_rights: true });
   });
 
   it("uses YouTube metadata intake, account, and managed-output upload APIs", async () => {
@@ -70,16 +105,23 @@ describe("API contract integration", () => {
     expect(isSupportedVideo(new File(["data"], "document.pdf"))).toBe(false);
   });
 
-  it("uses the implemented transcription and highlight request shapes", async () => {
+  it("starts transcription asynchronously, polls its state, fetches the result, and analyzes highlights", async () => {
     const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(transcriptionJob, 202))
+      .mockResolvedValueOnce(jsonResponse({ ...transcriptionJob, status: "running", stage: "transcribing" }))
       .mockResolvedValueOnce(jsonResponse(transcript))
       .mockResolvedValueOnce(jsonResponse(highlightResult));
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(api.transcribe("Episode one.mp4")).resolves.toEqual(transcript);
+    await expect(api.startTranscription("Episode one.mp4")).resolves.toEqual(transcriptionJob);
+    await expect(api.getTranscriptionJob(transcriptionJob.job_id)).resolves.toMatchObject({ status: "running", stage: "transcribing" });
+    await expect(api.getTranscriptionResult(transcriptionJob.job_id)).resolves.toEqual(transcript);
     await expect(api.analyzeHighlights(transcript)).resolves.toEqual(highlightResult);
     expect(JSON.parse((fetchMock.mock.calls[0]?.[1] as RequestInit).body as string)).toEqual({ input_path: "Episode one.mp4" });
-    expect(JSON.parse((fetchMock.mock.calls[1]?.[1] as RequestInit).body as string)).toEqual({ duration: 60, segments: transcript.segments });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/video/transcribe", `/api/video/transcribe/${transcriptionJob.job_id}`, `/api/video/transcribe/${transcriptionJob.job_id}/result`, "/api/video/highlights",
+    ]);
+    expect(JSON.parse((fetchMock.mock.calls[3]?.[1] as RequestInit).body as string)).toEqual({ duration: 60, segments: transcript.segments });
   });
 
   it("submits subtitle renders and quick clips using their existing job endpoints", async () => {
@@ -148,12 +190,21 @@ describe("API contract integration", () => {
     } satisfies Partial<ApiError>));
   });
 
+  it("shows safe field locations returned for an invalid editing request", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse({
+      detail: "Editing request failed field validation.",
+      fields: [{ field: "captions.0.words.2.end", reason: "less_than_equal" }],
+    }, 422)));
+    await expect(api.renderEditing("a".repeat(32) + ".mp4", 30, {} as never, []))
+      .rejects.toMatchObject({ status: 422, message: "Editing request failed field validation. Fields: captions.0.words.2.end (less than equal)." });
+  });
+
   it("rejects malformed JSON and response objects that do not match the API schema", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(new Response("not json", { status: 200 }))
       .mockResolvedValueOnce(jsonResponse({ duration: 4, segments: [] }));
     vi.stubGlobal("fetch", fetchMock);
     await expect(api.listClips()).rejects.toMatchObject({ message: "The backend returned an unreadable response." });
-    await expect(api.transcribe("sample.mp4")).rejects.toMatchObject({ message: "The backend returned invalid transcription data." });
+    await expect(api.getTranscriptionResult("bad-job")).rejects.toMatchObject({ message: "The backend returned invalid transcription data." });
   });
 });

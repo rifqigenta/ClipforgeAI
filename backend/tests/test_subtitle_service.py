@@ -166,10 +166,19 @@ class SubtitleTemplateTests(unittest.TestCase):
         bold = render_ass(document, "bold")
         highlight = render_ass(document, "highlight")
         self.assertIn("Style: Default,Arial,48", clean)
+        self.assertIn("WrapStyle: 0", clean)
         self.assertIn(",0,0,0,0,100,100", clean)
         self.assertIn(",1,0,0,0,100,100", bold)
         self.assertIn("\\c&H00FFD700&", highlight)
         self.assertEqual(len([line for line in highlight.splitlines() if line.startswith("Dialogue:")]), 3)
+
+    def test_long_plain_caption_is_wrapped_including_unbroken_text(self):
+        text = "A readable sentence " * 5 + "x" * 60
+        document = prepare_subtitles({"duration": 5, "segments": [{"start": 0, "end": 4, "text": text}]})
+        ass = render_ass(document, "clean")
+        dialogue = next(line for line in ass.splitlines() if line.startswith("Dialogue:"))
+        self.assertIn(r"\N", dialogue)
+        self.assertNotIn("x" * 60, dialogue)
 
     def test_highlight_events_follow_word_intervals_and_leave_long_gaps_blank(self):
         transcript = sample_transcript()
@@ -192,6 +201,27 @@ class SubtitleTemplateTests(unittest.TestCase):
         ass = render_ass(document, "clean")
         self.assertIn(r"\{\\an7\}hello\Nworld", ass)
         self.assertNotIn("{\\an7}", ass)
+
+    def test_long_cjk_and_unbroken_text_is_split_and_hard_wrapped(self):
+        text = "界" * 100 + "UnbrokenEnglishWord" * 8
+        document = prepare_subtitles({"duration": 8, "segments": [{"start": 0, "end": 8, "text": text}]})
+        self.assertGreater(len(document.cues), 1)
+        self.assertTrue(all(len(cue.text) <= 42 for cue in document.cues))
+        self.assertIn("long_segment_split_for_layout", {item["code"] for item in document.to_dict()["warnings"]})
+        ass = render_ass(document, "clean", SubtitleTemplateSettings(font_size=80, margin_vertical=320, margin_horizontal=120))
+        events = [line for line in ass.splitlines() if line.startswith("Dialogue:")]
+        self.assertTrue(events)
+        self.assertTrue(all("\\N" in line for line in events))
+        self.assertIn("{\\fs", events[0], "long CJK captions should shrink to fit both safe margins")
+        self.assertEqual("".join(cue.text for cue in document.cues), text)
+
+    def test_highlighted_cjk_cue_hard_wraps_without_losing_word_color_tags(self):
+        text = "界" * 40
+        document = prepare_subtitles({"duration": 8, "segments": [{"start": 0, "end": 8, "text": text, "words": [{"start": 0.2, "end": 0.8, "word": text}]}]})
+        ass = render_ass(document, "highlight", SubtitleTemplateSettings(font_size=80, margin_vertical=320, margin_horizontal=48))
+        event = next(line for line in ass.splitlines() if line.startswith("Dialogue:"))
+        self.assertIn("\\N", event)
+        self.assertIn("{\\c", event)
 
     def test_template_identifiers_and_settings_are_validated(self):
         with self.assertRaises(SubtitleValidationError):

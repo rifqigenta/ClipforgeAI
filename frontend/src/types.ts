@@ -10,6 +10,16 @@ export type Transcription = {
   duration: number;
   segments: TranscriptSegment[];
 };
+export type TranscriptionJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+export type TranscriptionJob = {
+  job_id: string;
+  status: TranscriptionJobStatus;
+  created_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+  stage?: string;
+  error?: string;
+};
 export type HighlightCandidate = {
   id: string;
   rank: number;
@@ -58,6 +68,8 @@ export type Clip = {
 };
 export type ClipList = { clips: Clip[]; total: number; limit: number; offset: number };
 export type UploadedMedia = { input_path: string; size_bytes: number };
+export type ManagedSource = { filename: string; title: string; duration_seconds: number | null; source_url: string | null; source_type: "local_upload" | "direct_download" | "youtube_download"; relative_path: string; size_bytes: number; imported_at: string };
+export type SourceTechnicalInfo = { width: number | null; height: number | null; video_codec: string | null; audio_codec: string | null; bitrate: number | null; duration_seconds: number | null; quality_source: "original_managed_media" };
 export type YouTubeSourceIntake = {
   status: "metadata_retrieved" | "metadata_unavailable" | "unavailable";
   acquisition_status: "unsupported_source";
@@ -128,4 +140,12 @@ export type EditingPlan = {
     layers: Array<{ asset_id: string; role: "music" | "ambience" | "sfx"; start: number; duration: number; volume: number; fade_in: number; fade_out: number; duck_under_speech: boolean; rationale: string; asset: PlannedAsset | null; availability: "available" | "unavailable" }>;
     ducking: "speech_sidechain" | "none"; limiter: "sample_peak_0_95"; rationale: string;
   };
+};
+export type EditingJobRequest = {
+  input_clip_filename: string;
+  source_start_seconds: number;
+  duration_seconds: number;
+  fps: 30;
+  configuration: EditingConfiguration;
+  captions: Array<{ text: string; start: number; end: number; words: Array<{ text: string; start: number; end: number }> }>;
 };

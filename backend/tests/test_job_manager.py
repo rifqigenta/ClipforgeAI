@@ -358,6 +358,36 @@ class JobManagerTests(unittest.TestCase):
 
 
 class MediaResourceLimiterTests(unittest.TestCase):
+    def test_active_operation_diagnostics_clear_after_success_and_exception(self):
+        limiter = MediaResourceLimiter(max_concurrent=1)
+        with limiter.acquire("clip_job_render"):
+            active = limiter.active_operations()
+            self.assertEqual([operation for operation, _ in active], ["clip_job_render"])
+            self.assertGreaterEqual(active[0][1], 0)
+            with limiter.try_acquire("transcription") as acquired:
+                self.assertFalse(acquired)
+        self.assertEqual(limiter.active_operations(), ())
+
+        with self.assertRaises(RuntimeError):
+            with limiter.try_acquire("transcription") as acquired:
+                self.assertTrue(acquired)
+                raise RuntimeError("synthetic failure")
+        self.assertEqual(limiter.active_operations(), ())
+        with limiter.try_acquire("transcription") as acquired:
+            self.assertTrue(acquired)
+
+    def test_cancellable_permit_is_untracked_and_released_when_cancelled_during_work(self):
+        limiter = MediaResourceLimiter(max_concurrent=1)
+        cancel = threading.Event()
+        with self.assertRaises(RuntimeError):
+            with limiter.acquire_cancellable(cancel, operation="editing_render"):
+                self.assertEqual(limiter.active_operations()[0][0], "editing_render")
+                cancel.set()
+                raise RuntimeError("worker stopped after cancellation")
+        self.assertEqual(limiter.active_operations(), ())
+        with limiter.try_acquire("transcription") as acquired:
+            self.assertTrue(acquired)
+
     def test_permit_is_released_when_operation_raises(self):
         limiter = MediaResourceLimiter(max_concurrent=1)
         with self.assertRaises(RuntimeError):
@@ -427,16 +457,17 @@ class SharedMediaRouteLimiterTests(unittest.TestCase):
         self.assertEqual(raised.exception.detail, main.MEDIA_BUSY_MESSAGE)
         validate.assert_not_called()
 
-    def test_transcription_returns_429_when_shared_permit_is_busy(self):
+    def test_transcription_queues_behind_an_occupied_shared_permit(self):
         with patch("app.main._resolve_input", return_value=Path("safe.wav")):
-            with main.media_resource_limiter.acquire():
-                with patch("app.main.transcribe_audio") as transcribe:
-                    with self.assertRaises(HTTPException) as raised:
-                        main.video_transcribe(self.transcribe_request)
-
-        self.assertEqual(raised.exception.status_code, 429)
-        self.assertEqual(raised.exception.detail, main.MEDIA_BUSY_MESSAGE)
-        transcribe.assert_not_called()
+            with patch("app.main.transcribe_audio", return_value={"language": "en", "duration": 1, "segments": []}) as transcribe:
+                with main.media_resource_limiter.acquire("clip_job_render"):
+                    submitted = main.video_transcribe(self.transcribe_request)
+                    self.assertEqual(submitted["status"], "queued")
+                    transcribe.assert_not_called()
+                completed = wait_for_status(self.manager, submitted["job_id"], {"completed"})
+        self.assertEqual(completed["status"], "completed")
+        transcribe.assert_called_once()
+        self.assert_shared_permit_available()
 
     def test_sync_clip_releases_shared_permit_after_success_and_failures(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -469,16 +500,21 @@ class SharedMediaRouteLimiterTests(unittest.TestCase):
 
     def test_transcription_releases_shared_permit_after_success_and_failure(self):
         with patch("app.main._resolve_input", return_value=Path("safe.wav")):
-            with patch("app.main.transcribe_audio", return_value={"text": "mock"}):
-                self.assertEqual(main.video_transcribe(self.transcribe_request), {"text": "mock"})
-            self.assert_shared_permit_available()
-
-            with patch("app.main.transcribe_audio", side_effect=RuntimeError("mock failure")):
-                with self.assertRaises(HTTPException) as raised:
-                    main.video_transcribe(self.transcribe_request)
-            self.assertEqual(raised.exception.status_code, 500)
-            self.assertEqual(raised.exception.detail, "Transcription failed.")
-            self.assert_shared_permit_available()
+            for outcome, expected in [
+                ({"language": "en", "duration": 1, "segments": []}, "completed"),
+                (RuntimeError("mock failure"), "failed"),
+                (TimeoutError("mock timeout"), "failed"),
+            ]:
+                transcribe_patch = (
+                    patch("app.main.transcribe_audio", return_value=outcome)
+                    if isinstance(outcome, dict)
+                    else patch("app.main.transcribe_audio", side_effect=outcome)
+                )
+                with transcribe_patch:
+                    submitted = main.video_transcribe(self.transcribe_request)
+                    terminal = wait_for_status(self.manager, submitted["job_id"], {expected})
+                    self.assertEqual(terminal["status"], expected)
+                    self.assert_shared_permit_available()
 
     def test_background_clip_holds_the_same_permit_as_sync_routes(self):
         entered_render = threading.Event()
@@ -495,27 +531,26 @@ class SharedMediaRouteLimiterTests(unittest.TestCase):
             with patch("app.main._validate_clip_request", return_value=(Path("safe.mp4"), 10.0)):
                 with patch.object(main, "CLIPS_DIR", Path(temp_dir)):
                     with patch("app.main.create_clip", side_effect=mocked_render):
-                        submitted = main.submit_clip_job(self.request)
-                        self.assertTrue(entered_render.wait(1))
-
-                        with patch("app.main._validate_clip_request") as validate:
-                            with self.assertRaises(HTTPException) as raised:
-                                main.video_clip(self.request)
-                        self.assertEqual(raised.exception.status_code, 429)
-                        validate.assert_not_called()
-
                         with patch("app.main._resolve_input", return_value=Path("safe.wav")):
-                            with patch("app.main.transcribe_audio") as transcribe:
-                                with self.assertRaises(HTTPException) as raised:
-                                    main.video_transcribe(self.transcribe_request)
-                        self.assertEqual(raised.exception.status_code, 429)
-                        transcribe.assert_not_called()
-                        release_render.set()
-                        completed = wait_for_status(
-                            self.manager, submitted["job_id"], {"completed"}
-                        )
+                            with patch("app.main.transcribe_audio", return_value={"language": "en", "duration": 1, "segments": []}) as transcribe:
+                                submitted = main.submit_clip_job(self.request)
+                                self.assertTrue(entered_render.wait(1))
+
+                                with patch("app.main._validate_clip_request") as validate:
+                                    with self.assertRaises(HTTPException) as raised:
+                                        main.video_clip(self.request)
+                                self.assertEqual(raised.exception.status_code, 429)
+                                validate.assert_not_called()
+
+                                transcription = main.video_transcribe(self.transcribe_request)
+                                self.assertEqual(transcription["status"], "queued")
+                                transcribe.assert_not_called()
+                                release_render.set()
+                                completed = wait_for_status(self.manager, submitted["job_id"], {"completed"})
+                                transcribed = wait_for_status(self.manager, transcription["job_id"], {"completed"})
 
         self.assertEqual(completed["status"], "completed")
+        self.assertEqual(transcribed["status"], "completed")
         self.assert_shared_permit_available()
 
     def test_background_failure_releases_shared_permit(self):

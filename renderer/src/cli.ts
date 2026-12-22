@@ -76,7 +76,7 @@ const parseCueData = (value: unknown, durationSeconds: number): CaptionCue[] => 
     if (!cue || typeof cue !== 'object' || Array.isArray(cue)) throw new RendererError(`Caption cue ${cueIndex} is invalid.`);
     const item = cue as Record<string, unknown>;
     if (Object.keys(item).some((key) => !['text', 'start', 'end', 'words'].includes(key))) throw new RendererError('Caption cues contain unsupported fields.');
-    if (typeof item.text !== 'string' || item.text.length > 500 || !Array.isArray(item.words) || item.words.length > 40) {
+    if (typeof item.text !== 'string' || item.text.length > 300 || !Array.isArray(item.words) || item.words.length > 40) {
       throw new RendererError(`Caption cue ${cueIndex} has invalid text or words.`);
     }
     const start = finiteNumber(item.start, 'Caption start', 0, durationSeconds);

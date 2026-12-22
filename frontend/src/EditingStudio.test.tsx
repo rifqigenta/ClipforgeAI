@@ -9,6 +9,7 @@ vi.mock("./api", () => ({ api: mocks, formatApiError: (error: unknown) => error 
 const transcript: Transcription = { language: "id", duration: 42, segments: [{ start: 1, end: 4, text: "Contoh ucapan.", words: [{ start: 1, end: 2, word: "Contoh" }] }] };
 const candidate: HighlightCandidate = { id: "h1", rank: 1, start: 0, end: 10, duration: 10, score: 72, score_components: {}, reasons: ["Timing signal"], transcript_excerpt: "Contoh ucapan." };
 const clip: Clip = { filename: `${"a".repeat(32)}.mp4`, size_bytes: 1024, created_at: "2026-01-01", media_type: "video/mp4" };
+const baseClipJob: Job = { job_id: "base-job", status: "completed", created_at: "2026-01-01", started_at: "2026-01-01", completed_at: "2026-01-01", output_filename: clip.filename, metadata: { kind: "editing_base_clip", source_input_path: "source.mp4", source_start_seconds: candidate.start, duration_seconds: candidate.duration } };
 const decision: EditingDecision = { decision_schema_version: 1, selection: { family_id: "minimal_editorial", variant_id: "editorial_classic", confidence: 0.72, method: "deterministic_rules_v1", reasons: ["Measured speech"], used_signals: ["speaking_rate_wpm"], unavailable_signals: ["emotional_tone"], confidence_meaning: "Rule score separation, not probability." }, configuration: { schema_version: 1, style_family_id: "minimal_editorial", style_variant_id: "editorial_classic", aspect_ratio: "9:16", captions: { enabled: true, animation_preset: "gentle_fade", keyword_highlighting: false, position: "lower_third", typography_preset: "clean_sans" }, camera: { movement_preset: "static", intensity: 0 }, motion_graphics: { preset: "none", enabled: false }, transition_preset: "clean_cut", sound_design: { preset: "minimal_natural", enabled: true }, b_roll_strategy: "none" }, analysis: null };
 const asset: Asset = { asset_id: "b".repeat(32), category: "footage", relative_path: "footage/shot.mp4", file_type: ".mp4", duration_seconds: 3, width: 1280, height: 720, file_size: 1234, tags: [], description: "", provenance: "", rights_status: "unverified", license_name: "", restrictions: "", approved_for_use: false };
 
@@ -28,14 +29,31 @@ describe("Editing Studio", () => {
 
   it("previews an actual managed clip and prevents duplicate render submission", async () => {
     const onJob = vi.fn();
-    render(<EditingStudio clips={[clip]} jobs={[]} media={{ input_path: "source.mp4", size_bytes: 200 }} transcription={transcript} candidates={[candidate]} onJob={onJob}/>);
+    render(<EditingStudio clips={[clip]} jobs={[baseClipJob]} media={{ input_path: "source.mp4", size_bytes: 200 }} transcription={transcript} candidates={[candidate]} onJob={onJob}/>);
     await screen.findByText("Measured speech");
-    fireEvent.change(screen.getByLabelText("Managed source clip"), { target: { value: clip.filename } });
+    expect(screen.getByText(/interval verified/)).toBeInTheDocument();
     expect(screen.getByLabelText("Source media preview")).toHaveAttribute("src", "/source-preview");
     fireEvent.click(screen.getByRole("button", { name: "Render selected edit" }));
     await waitFor(() => expect(mocks.renderEditing).toHaveBeenCalledOnce());
     expect(onJob).toHaveBeenCalledWith({ job_id: "job1", status: "queued" });
     expect(mocks.renderEditing).toHaveBeenCalledWith(clip.filename, 10, decision.configuration, [{ text: "Contoh ucapan.", start: 1, end: 4, words: [{ text: "Contoh", start: 1, end: 2 }] }]);
+  });
+
+  it("keeps caption word timings inside cues and chunks oversized word groups", async () => {
+    const words = Array.from({ length: 43 }, (_, index) => ({ start: index * 0.2 - 0.05, end: index * 0.2 + 0.03, word: `w${index}` }));
+    const longTranscript: Transcription = { ...transcript, segments: [{ start: -0.1, end: 8, text: "Caption words", words }] };
+    render(<EditingStudio clips={[clip]} jobs={[baseClipJob]} media={{ input_path: "source.mp4", size_bytes: 200 }} transcription={longTranscript} candidates={[candidate]} onJob={() => undefined}/>);
+    await screen.findByText("Measured speech");
+    fireEvent.click(screen.getByRole("button", { name: "Render selected edit" }));
+    await waitFor(() => expect(mocks.renderEditing).toHaveBeenCalledOnce());
+    const captions = mocks.renderEditing.mock.calls[0]![3] as Array<{ text: string; start: number; end: number; words: Array<{ text: string; start: number; end: number }> }>;
+    expect(captions).toHaveLength(2);
+    expect(captions[0]!.words).toHaveLength(40);
+    expect(captions[1]!.words).toHaveLength(1);
+    for (const cue of captions) for (const word of cue.words) {
+      expect(word.start).toBeGreaterThanOrEqual(cue.start);
+      expect(word.end).toBeLessThanOrEqual(cue.end);
+    }
   });
 
   it("ignores a stale Director response after selecting a different highlight", async () => {

@@ -1,4 +1,5 @@
 import os
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -74,13 +75,20 @@ class RequestHardeningTests(unittest.TestCase):
         private_path = Path("C:/private/media/video.mp4")
         with patch("app.main._resolve_input", return_value=private_path):
             with patch("app.main.transcribe_audio", side_effect=RuntimeError("failed at C:/private/media/video.mp4")):
-                with self.assertLogs("app.main", level="ERROR") as captured:
-                    with self.assertRaises(main.HTTPException) as raised:
-                        main.video_transcribe(main.TranscribeRequest(input_path="video.mp4"))
-        self.assertEqual(raised.exception.status_code, 500)
-        self.assertEqual(raised.exception.detail, "Transcription failed.")
+                with self.assertLogs("app.services.job_manager", level="ERROR") as captured:
+                    with TestClient(main.app) as client:
+                        submitted = client.post("/video/transcribe", json={"input_path": "video.mp4"})
+                        self.assertEqual(submitted.status_code, 202)
+                        status_url = f"/video/transcribe/{submitted.json()['job_id']}"
+                        deadline = time.monotonic() + 2
+                        while time.monotonic() < deadline:
+                            status = client.get(status_url).json()
+                            if status["status"] == "failed":
+                                break
+                            time.sleep(0.01)
+        self.assertEqual(status["error"], "Transcription failed.")
         log_text = "\n".join(captured.output)
-        self.assertIn("event=transcription_failed", log_text)
+        self.assertIn("event=background_job_failed", log_text)
         self.assertNotIn("C:/private/media", log_text)
 
 

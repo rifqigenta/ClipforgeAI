@@ -12,7 +12,7 @@ The existing clipping and subtitle workflows are implemented. The AI Editing Eng
 - `POST /media` streams a selected video into the configured media workspace, validates its duration and video stream with FFprobe, and returns only its workspace-relative filename and byte size.
 - `GET /video/info?path=<local-path>` reads container format metadata with `ffprobe`.
 - `POST /video/clip` creates a clip from a local file; vertical 720×1280 output is enabled by default.
-- `POST /video/transcribe` returns language, duration, transcript segments, and word timestamps.
+- `POST /video/transcribe` queues a bounded local transcription job and immediately returns its job ID. `GET /video/transcribe/{job_id}` reports status; `GET /video/transcribe/{job_id}/result` returns language, duration, transcript segments, and word timestamps after completion.
 - `POST /video/highlights` analyzes an existing transcription and returns ranked, explainable clip candidates.
 - `POST /editing/direct` analyzes one transcript interval and returns a deterministic style selection, signal availability, rationale, and validated version-1 editing configuration.
 - `GET /editing/styles` returns registered style variants with validated configurations.
@@ -30,7 +30,8 @@ The existing clipping and subtitle workflows are implemented. The AI Editing Eng
 - `GET /clips` lists generated clips with safe metadata and pagination.
 - `GET /clips/{filename}/preview` streams a clip for browser playback, including byte-range seeking.
 - `GET /media/{filename}/preview` streams a workspace-confined uploaded source with byte-range seeking.
-- `POST /youtube/source` validates supported YouTube links and retrieves public metadata through `videos.list`; source-file acquisition is explicitly unsupported.
+- `POST /youtube/acquire` validates one YouTube video URL, requires confirmation that the user owns the video or has permission, and attempts an unauthenticated download only when the extractor can access a video file. Successful files are validated and registered in Managed Source Media. This does not make every YouTube video downloadable.
+- `GET /media/sources` lists local uploads and successful direct URL/YouTube imports. `POST /media/import-url` remains for authorized direct HTTPS video files.
 - `GET /youtube/account`, `GET /youtube/connect`, `GET /youtube/oauth/callback`, and `DELETE /youtube/account` implement local account connection status, OAuth, and disconnect.
 - `POST /youtube/uploads` queues a confirmed resumable upload from a managed output; `POST /youtube/uploads/{job_id}/cancel` cancels an active transfer.
 - `GET /clips/{filename}/download` downloads a generated clip as an attachment.
@@ -42,10 +43,11 @@ Media input paths must resolve inside the configured local media workspace. The 
 
 - Windows and Python 3.12 (the inspected local virtual environment uses Python 3.12).
 - FFmpeg and FFprobe available on `PATH`.
+- A supported JavaScript runtime for yt-dlp's YouTube challenge handling: Deno 2.3+ is preferred; Node 22+ is used when Deno is unavailable.
 - Media files stored inside the configured media workspace.
 - Internet access the first time a Faster Whisper model must be downloaded, unless the model is already cached. Inference then runs locally.
 
-The checked-in `backend/requirements.txt` declares the Python packages used by the backend, including `faster-whisper==1.2.1`. FFmpeg and FFprobe are external executables and are not installed by the Python requirements file. The backend checks both tools at startup and reports their versions. If either is unavailable, the API still starts, but video operations requiring these tools will fail until FFmpeg is installed and available on PATH.
+The checked-in `backend/requirements.txt` declares the Python packages used by the backend, including `faster-whisper==1.2.1` and `yt-dlp[default]` with its matching EJS component. FFmpeg, FFprobe, and the JavaScript runtime are external executables and are not installed by the Python requirements file. The backend checks FFmpeg/FFprobe at startup; YouTube extraction uses Deno when available and otherwise Node. If no supported runtime is available, YouTube challenge handling may fail with a specific fallback error.
 
 Verify the tools from Windows PowerShell with:
 
@@ -249,7 +251,7 @@ The workflow is: select a supported video (MP4, MOV, MKV, WebM, AVI, or M4V), wa
 
 ### YouTube link intake and channel uploads
 
-The source panel accepts secure `youtube.com/watch?v=…`, `youtu.be/…`, and `youtube.com/shorts/…` links. `POST /youtube/source` extracts only a validated 11-character video ID and calls the fixed official YouTube Data API `videos.list` metadata endpoint when `YOUTUBE_API_KEY` is configured. It never fetches the submitted URL, follows a user-controlled redirect, or downloads source media. The API can return public metadata, but it does not provide arbitrary source-video files. Accordingly every URL result reports `acquisition_status: unsupported_source`; it cannot be sent to Whisper or highlight analysis. Use local file upload for media you own or are authorized to process. The Data API's caption endpoints are separate: listing track metadata is not caption content, and downloading a track requires edit permission for that video's captions. It is not a public caption-download substitute.
+The source panel accepts secure `youtube.com/watch?v=…`, `youtu.be/…`, and `youtube.com/shorts/…` links. You can confirm that you own the video or have permission and ask `POST /youtube/acquire` to download one accessible video using the pinned unauthenticated `yt-dlp` provider. ClipForge does not use account cookies, login, DRM circumvention, or access-restriction bypasses. Success means an actual video file was downloaded, size bounded, probed by FFprobe, and registered in Managed Source Media; that source is then selectable for transcription and Editing Studio. YouTube does not make every video available to this mechanism. Private, age/region restricted, sign-in required, unsupported, or temporarily unavailable videos return a reason and suggest local upload or an authorized direct file URL. The separate `POST /youtube/source` endpoint remains for optional official API metadata lookup when `YOUTUBE_API_KEY` is configured; metadata is not acquisition success. Caption track metadata/download permissions remain separate and are not used as a source fallback.
 
 To enable metadata lookup, create a Google Cloud project, enable **YouTube Data API v3**, create an API key restricted to that API, and set `YOUTUBE_API_KEY`. The key stays on the backend. Missing keys and inaccessible videos produce honest metadata-unavailable states.
 
@@ -352,11 +354,19 @@ Invoke-RestMethod "http://127.0.0.1:8000/jobs/$($job.job_id)"
 
 ```powershell
 $body = @{ input_path = 'input.mp4'; hotwords = 'ClipForge' } | ConvertTo-Json
-Invoke-RestMethod http://127.0.0.1:8000/video/transcribe -Method Post -ContentType 'application/json' -Body $body
+$transcriptionJob = Invoke-RestMethod http://127.0.0.1:8000/video/transcribe -Method Post -ContentType 'application/json' -Body $body
+$transcriptionJob
+Invoke-RestMethod "http://127.0.0.1:8000/video/transcribe/$($transcriptionJob.job_id)"
 ```
 
 ```powershell
-$transcription = Invoke-RestMethod http://127.0.0.1:8000/video/transcribe -Method Post -ContentType 'application/json' -Body (@{ input_path = 'input.mp4' } | ConvertTo-Json)
+$transcriptionJob = Invoke-RestMethod http://127.0.0.1:8000/video/transcribe -Method Post -ContentType 'application/json' -Body (@{ input_path = 'input.mp4' } | ConvertTo-Json)
+do {
+  Start-Sleep -Seconds 3
+  $status = Invoke-RestMethod "http://127.0.0.1:8000/video/transcribe/$($transcriptionJob.job_id)"
+} while ($status.status -in @('queued', 'running'))
+if ($status.status -ne 'completed') { throw $status.error }
+$transcription = Invoke-RestMethod "http://127.0.0.1:8000/video/transcribe/$($transcriptionJob.job_id)/result"
 $subtitleRequest = @{ transcription = $transcription; template_id = 'highlight'; font_size = 52 } | ConvertTo-Json -Depth 100
 Invoke-RestMethod http://127.0.0.1:8000/video/subtitles -Method Post -ContentType 'application/json' -Body $subtitleRequest
 $renderRequest = @{ input_path = 'input.mp4'; clip_start = 10; clip_end = 40; transcription = $transcription; template_id = 'highlight' } | ConvertTo-Json -Depth 100

@@ -4,6 +4,15 @@ import type { Asset, Clip, EditingDecision, EditingPlan, HighlightCandidate, Job
 
 function time(seconds: number) { const n = Math.max(0, Math.floor(seconds)); return `${Math.floor(n / 60)}:${String(n % 60).padStart(2, "0")}`; }
 
+const transcriptSessionIds = new WeakMap<object, number>();
+let nextTranscriptSessionId = 1;
+function transcriptSessionId(transcription: Transcription | null) {
+  if (!transcription) return "none";
+  let id = transcriptSessionIds.get(transcription);
+  if (!id) { id = nextTranscriptSessionId++; transcriptSessionIds.set(transcription, id); }
+  return String(id);
+}
+
 type EditingStudioProps = { clips: Clip[]; jobs: Job[]; media: UploadedMedia | null; transcription: Transcription | null; candidates: HighlightCandidate[]; onJob: (job: Job) => void };
 type CaptionRequest = Array<{ text: string; start: number; end: number; words: Array<{ text: string; start: number; end: number }> }>;
 
@@ -11,9 +20,24 @@ function makeCaptions(transcription: Transcription | null, candidate: HighlightC
   return (transcription?.segments ?? []).filter((segment) => Number.isFinite(segment.start) && Number.isFinite(segment.end) && segment.end > candidate.start && segment.start < candidate.end).slice(0, 200).map((segment) => {
     const start = Math.max(segment.start, candidate.start) - candidate.start;
     const end = Math.min(segment.end, candidate.end) - candidate.start;
-    const words = (segment.words ?? []).filter((word) => Number.isFinite(word.start) && Number.isFinite(word.end) && word.end > candidate.start && word.start < candidate.end).map((word) => ({ text: word.word, start: Math.max(word.start, candidate.start) - candidate.start, end: Math.min(word.end, candidate.end) - candidate.start }));
+    let previousEnd = start;
+    const words = (segment.words ?? []).filter((word) => Number.isFinite(word.start) && Number.isFinite(word.end) && word.end > candidate.start && word.start < candidate.end && word.word.length <= 100).map((word) => {
+      const wordStart = Math.max(start, Math.max(word.start, candidate.start) - candidate.start);
+      const wordEnd = Math.min(end, Math.min(word.end, candidate.end) - candidate.start);
+      if (wordEnd <= wordStart || wordStart < previousEnd) return null;
+      previousEnd = wordEnd;
+      return { text: word.word, start: wordStart, end: wordEnd };
+    }).filter((word): word is NonNullable<typeof word> => word !== null);
+    if (words.length > 40) {
+      const cues: CaptionRequest = [];
+      for (let index = 0; index < words.length; index += 40) {
+        const group = words.slice(index, index + 40);
+        cues.push({ text: group.map((word) => word.text).join(" ").slice(0, 500), start: group[0]!.start, end: group[group.length - 1]!.end, words: group });
+      }
+      return cues;
+    }
     return { text: segment.text, start, end, words };
-  });
+  }).flat().slice(0, 200);
 }
 
 function transcriptForCandidate(transcription: Transcription | null, candidate: HighlightCandidate) {
@@ -32,7 +56,6 @@ function jobPlan(job: Job | undefined): EditingPlan | null {
 
 export function EditingStudio({ clips, jobs, media, transcription, candidates, onJob }: EditingStudioProps) {
   const [candidateId, setCandidateId] = useState("");
-  const [clipName, setClipName] = useState("");
   const [decision, setDecision] = useState<EditingDecision | null>(null);
   const [styles, setStyles] = useState<RegisteredStyleFamily[]>([]);
   const [styleError, setStyleError] = useState("");
@@ -44,16 +67,26 @@ export function EditingStudio({ clips, jobs, media, transcription, candidates, o
   const [pendingSeek, setPendingSeek] = useState<number | null>(null);
   const [sourcePreviewError, setSourcePreviewError] = useState("");
   const [outputPreviewError, setOutputPreviewError] = useState("");
-  const [preparationJobs, setPreparationJobs] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [rendering, setRendering] = useState(false);
   const [preparingClip, setPreparingClip] = useState(false);
+  const preparingClipRef = useRef(false);
   const sourceVideo = useRef<HTMLVideoElement>(null);
   const candidate = candidates.find((item) => item.id === candidateId) ?? null;
-  const source = clips.find((item) => item.filename === clipName) ?? null;
-  const override = candidate ? overrides[candidate.id] : undefined;
+  const candidateKey = candidate ? `${transcriptSessionId(transcription)}:${media?.input_path ?? "none"}:${candidate.id}:${candidate.start}:${candidate.end}` : "";
+  const preparation = candidate && media ? jobs.find((job) => job.metadata?.kind === "editing_base_clip"
+    && job.metadata.source_input_path === media.input_path
+    && typeof job.metadata.source_start_seconds === "number"
+    && Math.abs(job.metadata.source_start_seconds - candidate.start) < 0.001
+    && typeof job.metadata.duration_seconds === "number"
+    && Math.abs(job.metadata.duration_seconds - candidate.duration) < 0.001
+    && job.status !== "failed" && job.status !== "cancelled") : undefined;
+  const source = preparation?.status === "completed" && preparation.output_filename
+    ? clips.find((item) => item.filename === preparation.output_filename) ?? null
+    : null;
+  const override = candidateKey ? overrides[candidateKey] : undefined;
   const configuration = override?.configuration ?? decision?.configuration ?? null;
   const outputJobs = jobs.filter((job) => job.metadata?.kind === "remotion_editing_render" && job.status === "completed" && job.output_filename)
     .sort((left, right) => String(right.completed_at ?? right.created_at).localeCompare(String(left.completed_at ?? left.created_at)));
@@ -106,11 +139,6 @@ export function EditingStudio({ clips, jobs, media, transcription, candidates, o
   useEffect(() => { if (outputJob) { setSelectedOutputId(outputJob.job_id); setPreviewMode("output"); setOutputPreviewError(""); } }, [outputJob?.job_id]);
   useEffect(() => { setSourcePreviewError(""); setPreviewMode("source"); }, [media?.input_path]);
 
-  useEffect(() => {
-    const preparation = jobs.find((job) => job.job_id === preparationJobs[candidateId]);
-    if (preparation?.status === "completed" && preparation.output_filename) setClipName(preparation.output_filename);
-  }, [jobs, candidateId]);
-
   const render = async () => {
     if (!candidate || !source || !decision || rendering) return;
     setRendering(true); setError(""); setMessage("");
@@ -126,22 +154,22 @@ export function EditingStudio({ clips, jobs, media, transcription, candidates, o
   };
 
   const createManagedBaseClip = async () => {
-    if (!candidate || !media || preparingClip) return;
+    if (!candidate || !media || preparingClipRef.current || (preparation && preparation.status !== "failed" && preparation.status !== "cancelled")) return;
+    preparingClipRef.current = true;
     setPreparingClip(true); setError(""); setMessage("");
     try {
       const job = await api.quickClip(media.input_path, candidate.start, candidate.duration);
-      setPreparationJobs((current) => ({ ...current, [candidate.id]: job.job_id }));
       onJob(job);
       setMessage(`Managed base clip queued for ${time(candidate.start)}–${time(candidate.end)}. The clip becomes selectable when its job completes.`);
     } catch (reason) { setError(formatApiError(reason)); }
-    finally { setPreparingClip(false); }
+    finally { preparingClipRef.current = false; setPreparingClip(false); }
   };
 
   return <section className="section-block studio-block" id="editing-studio" aria-labelledby="studio-title">
     <div className="section-title"><div><span className="section-kicker">EDITING ENGINE</span><h2 id="studio-title">Editing Studio</h2></div><span className="section-aside">Browser-session edit session · overrides last until refresh</span></div>
     {media && <div className="studio-source-meta"><b>Source media</b><span>{media.input_path}</span><span>{Math.ceil(media.size_bytes / 1024 / 1024)} MB · local workspace</span></div>}
     <div className="studio-selectors">
-      <label>Managed clip for Editing Engine render<select aria-label="Managed source clip" value={clipName} onChange={(event) => setClipName(event.target.value)}><option value="">Choose a rendered clip</option>{clips.map((item) => <option key={item.filename} value={item.filename}>{item.filename}</option>)}</select></label>
+      <div className="studio-selected-source"><b>Candidate-matched managed clip</b><span>{source ? `${source.filename} · ${candidate?.duration.toFixed(2)} sec · interval verified` : preparation ? `Base clip ${preparation.status} · ${preparation.job_id}` : "Create a managed clip for the selected candidate before rendering."}</span></div>
       <label>Completed Editing Engine output<select aria-label="Select rendered output" value={outputJob?.job_id ?? ""} onChange={(event) => { setSelectedOutputId(event.target.value); if (outputJobs.some((job) => job.job_id === event.target.value)) setPreviewMode("output"); }}><option value="">{outputJobs.length ? "Latest completed output" : "No completed editing output yet"}</option>{outputJobs.map((job) => <option key={job.job_id} value={job.job_id}>{job.job_id} · {String(job.metadata?.style_variant_id ?? "edit")}</option>)}</select></label>
     </div>
     <div className="studio-nav-preview">
@@ -158,8 +186,8 @@ export function EditingStudio({ clips, jobs, media, transcription, candidates, o
     {decision && candidate && configuration && <div className="studio-grid">
       <div className="studio-transcript"><div className="studio-subheading"><b>Transcript · {transcription?.language.toUpperCase()}</b><span>Click a timestamp to seek source media</span></div>{transcriptForCandidate(transcription, candidate).map((segment, index) => <div className="studio-transcript-row" key={`${segment.start}-${index}`}><button onClick={() => { if (Number.isFinite(segment.start)) setPendingSeek(segment.start); setPreviewMode("source"); }} disabled={!media || !Number.isFinite(segment.start)}>{Number.isFinite(segment.start) ? time(segment.start) : "Time unavailable"}</button><p>{segment.text}</p></div>)}{!transcriptForCandidate(transcription, candidate).some((segment) => Number.isFinite(segment.start) && Number.isFinite(segment.end)) && <p className="studio-note">No timestamped transcript segments are available for this interval. Any displayed untimed text cannot seek the preview.</p>}</div>
       <div className="studio-panel"><div className="studio-panel-head"><span className="section-kicker">DIRECTOR'S ORIGINAL SELECTION</span><h3>{decision.selection.family_id.replaceAll("_", " ")}</h3><p>{decision.selection.variant_id.replaceAll("_", " ")} · {decision.selection.method}</p></div><div className="director-reasons">{decision.selection.reasons.map((reason) => <p key={reason}>{reason}</p>)}</div><p className="studio-note">Rule separation: {Math.round(decision.selection.confidence * 100)} / 100. This is not a probability. The rationale remains tied to the original AI choice.</p>
-        <div className="style-override"><label>Effective registered style<select aria-label="Effective registered style" value={configuration.style_variant_id} disabled={!styles.length} onChange={(event) => { const selected = styles.flatMap((family) => family.variants).find((item) => item.id === event.target.value); if (selected && candidate) setOverrides((current) => ({ ...current, [candidate.id]: selected })); }}>{styles.flatMap((family) => family.variants.map((variant) => <option key={variant.id} value={variant.id}>{family.name} · {variant.name}</option>))}</select></label>{override ? <p className="override-label">User override · session only</p> : <p className="override-label">AI selection · no override</p>}{override && <button className="text-button" onClick={() => setOverrides((current) => { const next = { ...current }; delete next[candidate.id]; return next; })}>Restore AI selection</button>}{styleError && <small role="status">Registered alternatives unavailable: {styleError}</small>}</div>
-        <div className="signal-columns"><div><b>Signals used</b>{decision.selection.used_signals.length ? decision.selection.used_signals.map((signal) => <span key={signal}>{signal.replaceAll("_", " ")}</span>) : <small>None supplied</small>}</div><div><b>Unavailable</b>{decision.selection.unavailable_signals.map((signal) => <span key={signal}>{signal.replaceAll("_", " ")}</span>)}</div></div><div className="studio-config"><b>Effective validated configuration</b><span>9:16 · {configuration.camera.movement_preset.replaceAll("_", " ")} camera</span><span>Captions {configuration.captions.enabled ? "enabled" : "disabled"} · {configuration.captions.typography_preset.replaceAll("_", " ")}</span><span>B-roll {configuration.b_roll_strategy.replaceAll("_", " ")} · Sound design {configuration.sound_design.enabled ? "enabled" : "disabled"}</span></div><button className="button button-secondary render-button" onClick={() => void createManagedBaseClip()} disabled={!media || !candidate || preparingClip}>{preparingClip ? "Submitting base clip…" : "Create managed clip for this interval"}</button><button className="button button-primary render-button" onClick={() => void render()} disabled={!source || rendering}>{rendering ? "Submitting…" : "Render selected edit"}</button>{!source && <small className="studio-note">Create the interval clip above or select an existing matching managed clip.</small>}</div>
+        <div className="style-override"><label>Effective registered style<select aria-label="Effective registered style" value={configuration.style_variant_id} disabled={!styles.length} onChange={(event) => { const selected = styles.flatMap((family) => family.variants).find((item) => item.id === event.target.value); if (selected && candidateKey) setOverrides((current) => ({ ...current, [candidateKey]: selected })); }}>{styles.flatMap((family) => family.variants.map((variant) => <option key={variant.id} value={variant.id}>{family.name} · {variant.name}</option>))}</select></label>{override ? <p className="override-label">User override · session only</p> : <p className="override-label">AI selection · no override</p>}{override && <button className="text-button" onClick={() => setOverrides((current) => { const next = { ...current }; delete next[candidateKey]; return next; })}>Restore AI selection</button>}{styleError && <small role="status">Registered alternatives unavailable: {styleError}</small>}</div>
+        <div className="signal-columns"><div><b>Signals used</b>{decision.selection.used_signals.length ? decision.selection.used_signals.map((signal) => <span key={signal}>{signal.replaceAll("_", " ")}</span>) : <small>None supplied</small>}</div><div><b>Unavailable</b>{decision.selection.unavailable_signals.map((signal) => <span key={signal}>{signal.replaceAll("_", " ")}</span>)}</div></div><div className="studio-config"><b>Effective validated configuration</b><span>9:16 · {configuration.camera.movement_preset.replaceAll("_", " ")} camera</span><span>Captions {configuration.captions.enabled ? "enabled" : "disabled"} · {configuration.captions.typography_preset.replaceAll("_", " ")}</span><span>B-roll {configuration.b_roll_strategy.replaceAll("_", " ")} · Sound design {configuration.sound_design.enabled ? "enabled" : "disabled"}</span></div><button className="button button-secondary render-button" onClick={() => void createManagedBaseClip()} disabled={!media || !candidate || preparingClip || Boolean(preparation && preparation.status !== "failed" && preparation.status !== "cancelled")}>{preparingClip ? "Submitting base clip…" : preparation?.status === "failed" || preparation?.status === "cancelled" ? "Retry managed clip creation" : "Create managed clip for this interval"}</button><button className="button button-primary render-button" onClick={() => void render()} disabled={!source || rendering}>{rendering ? "Submitting…" : "Render selected edit"}</button>{!source && <small className="studio-note">Rendering is enabled only for a base clip created from this exact source interval.</small>}</div>
       <div className="studio-plan-note"><div className="plan-section"><b>B-roll plan</b><p>{plan?.broll.rationale ?? (planError || "Select a managed clip to inspect the current plan.")}</p>{plan && plan.broll.visual_analysis === "not_performed" && <small>Selection uses transcript and supplied asset metadata; footage pixels are not analyzed.</small>}{plan?.broll.placements.map((placement) => <div className="plan-row" key={placement.asset_id}><b>Local footage · {time(placement.start)} · {placement.duration.toFixed(1)} sec</b><span>{placement.availability === "unavailable" ? "Selected asset unavailable" : placement.asset?.relative_path}</span>{placement.asset && <span>{placement.asset.description || "No description"} · {placement.asset.tags.join(", ") || "No supplied tags"}</span>}<small>{placement.rationale}</small></div>)}{plan?.broll.motion_graphics.map((graphic, index) => <div className="plan-row" key={`${graphic.treatment}-${index}`}><b>Motion graphic · {graphic.treatment.replaceAll("_", " ")} · {time(graphic.start)} · {graphic.duration.toFixed(1)} sec</b><span>{graphic.text || "No text"} · {graphic.content_source.replaceAll("_", " ")}</span><small>{graphic.rationale}</small></div>)}{plan && !plan.broll.placements.length && !plan.broll.motion_graphics.length && <small>Empty plan · no B-roll or motion graphic placements.</small>}</div>
         <div className="plan-section"><b>Sound-design plan</b>{plan ? <><p>{plan.sound_design.rationale}</p><div className="plan-row"><b>Original source audio</b><span>Gain {plan.sound_design.source_gain.toFixed(2)} · limiter {plan.sound_design.limiter.replaceAll("_", " ")}</span></div><div className="plan-row"><b>Ducking: {plan.sound_design.ducking === "speech_sidechain" ? "automatic speech sidechain" : "off"}</b><span>{plan.sound_design.ducking === "speech_sidechain" ? "Music and ambience are reduced under source speech." : "No ducking is applied."}</span></div>{plan.sound_design.layers.map((layer, index) => <div className="plan-row audio-layer" key={`${layer.asset_id}-${index}`}><b>{layer.role === "sfx" ? "Sound effect" : layer.role} · {time(layer.start)} · {layer.duration.toFixed(1)} sec</b><span>{layer.availability === "unavailable" ? "Selected asset unavailable" : layer.asset?.relative_path}</span>{layer.asset && <span>{layer.asset.description || "No description"} · {layer.asset.tags.join(", ") || "No supplied tags"}</span>}<span>Gain {layer.volume.toFixed(2)} · fade-in {layer.fade_in.toFixed(1)} sec · fade-out {layer.fade_out.toFixed(1)} sec · {layer.duck_under_speech ? "ducked under speech" : "not ducked"}</span><small>{layer.rationale}</small></div>)}{!plan.sound_design.layers.length && <small>No additional audio layers selected.</small>}</> : <p>{planError || "Sound plan unavailable until a managed clip is selected."}</p>}</div></div>
     </div>}

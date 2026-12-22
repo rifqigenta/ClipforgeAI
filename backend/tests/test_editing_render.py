@@ -85,6 +85,17 @@ class FakeProcess:
 
 
 class RendererProcessSupervisionTests(unittest.TestCase):
+    def test_renderer_diagnostic_never_echoes_arbitrary_caption_or_paths(self):
+        diagnostic = render_service._safe_renderer_diagnostic(
+            b"private transcript at Z:\\private\\source.mp4: unsupported render"
+        )
+        self.assertNotIn("private transcript", diagnostic)
+        self.assertNotIn("source.mp4", diagnostic)
+        self.assertIn("check local browser", diagnostic)
+        self.assertIn("workspace is locked", render_service._safe_renderer_diagnostic(
+            b"Another renderer process is active, or a stale renderer lock requires manual review."
+        ))
+
     def setUp(self):
         self.manager = InProcessJobManager()
         self.manager.start()
@@ -392,6 +403,26 @@ class EditingRenderLifecycleTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools are unavailable")
 class LocalAudioMixIntegrationTests(unittest.TestCase):
+    def test_source_gain_is_renderable_without_additional_asset_layers(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rendered = root / "render.mp4"
+            mixed = root / "mixed.mp4"
+            subprocess.run([
+                "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=320x240:r=24:d=1",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1", "-c:v", "libx264",
+                "-preset", "ultrafast", "-c:a", "aac", "-shortest", str(rendered),
+            ], check=True, timeout=20, shell=False)
+            render_service._run_audio_mix(
+                ffmpeg=Path(shutil.which("ffmpeg")), rendered=rendered, output=mixed, layers=[],
+                duration=1.0, source_gain=0.8, source_has_audio=True,
+                control=SimpleNamespace(cancel_event=threading.Event()),
+            )
+            self.assertTrue(mixed.is_file())
+            self.assertTrue(render_service.has_video_stream(str(mixed)))
+
     def test_sidechain_mix_is_limited_and_keeps_video_duration(self):
         from types import SimpleNamespace
 
@@ -488,6 +519,7 @@ class EditingJobApiTests(unittest.TestCase):
         invalid_caption["captions"] = [{"text": "private transcript text", "start": 0, "end": 2, "words": [], "path": "x"}]
         response = TestClient(main.app).post("/jobs/editing", json=invalid_caption)
         self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()["fields"][0]["field"], "captions.0.path")
         self.assertNotIn("private transcript text", response.text)
 
     def test_cancel_queued_job_and_reject_cancellation_after_completion(self):

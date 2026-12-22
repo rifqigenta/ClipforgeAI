@@ -70,6 +70,39 @@ class EditingStudioApiTests(unittest.TestCase):
         with TestClient(main.app) as client:
             response = client.post("/editing/plan", json=payload)
         self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()["fields"][0]["field"], "input_clip_filename")
+
+    def test_plan_returns_safe_field_error_for_caption_that_cannot_fit_layout_bounds(self):
+        secret_text = "CJK-unbroken-caption-" * 20
+        payload = {
+            "input_clip_filename": "a" * 32 + ".mp4", "source_start_seconds": 0,
+            "duration_seconds": 10, "fps": 30,
+            "configuration": configuration_for_variant("editorial_classic").model_dump(mode="json"),
+            "captions": [{"text": secret_text, "start": 1, "end": 5, "words": []}],
+        }
+        with TestClient(main.app) as client:
+            response = client.post("/editing/plan", json=payload)
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()["fields"][0]["field"], "captions.0.text")
+        self.assertNotIn(secret_text, response.text)
+
+    def test_plan_serializes_approved_broll_and_audio_asset_summaries(self):
+        configuration = configuration_for_variant("cinematic_reflective").model_dump(mode="json")
+        assets = [
+            {"asset_id": "a" * 32, "category": "footage", "relative_path": "footage/ocean.mp4", "description": "ocean waves shoreline", "tags": ["ocean", "waves"], "rights_status": "public_domain", "approved_for_use": True, "duration_seconds": 4.0},
+            {"asset_id": "b" * 32, "category": "music", "relative_path": "music/calm.wav", "description": "instrumental music", "tags": ["cinematic", "instrumental"], "rights_status": "public_domain", "approved_for_use": True, "duration_seconds": 10.0},
+            {"asset_id": "c" * 32, "category": "ambience", "relative_path": "ambience/coast.wav", "description": "ambient coast", "tags": ["cinematic", "ambient"], "rights_status": "public_domain", "approved_for_use": True, "duration_seconds": 10.0},
+            {"asset_id": "d" * 32, "category": "sfx", "relative_path": "sfx/sweep.wav", "description": "transition", "tags": ["transition"], "rights_status": "public_domain", "approved_for_use": True, "duration_seconds": 1.0},
+        ]
+        request = main.EditingJobRequest.model_validate({
+            "input_clip_filename": "e" * 32 + ".mp4", "source_start_seconds": 0,
+            "duration_seconds": 10, "fps": 30, "configuration": configuration,
+            "captions": [{"text": "Ocean waves along the shoreline", "start": 1.0, "end": 4.0, "words": []}],
+        })
+        with patch.object(main.asset_library, "available_approved_assets", return_value=assets):
+            _, _, snapshot = main._editing_plan_snapshot(request)
+        self.assertEqual(snapshot["broll"]["placements"][0]["asset"]["category"], "footage")
+        self.assertEqual({layer["asset"]["category"] for layer in snapshot["sound_design"]["layers"]}, {"music", "ambience", "sfx"})
 
 
 if __name__ == "__main__":
