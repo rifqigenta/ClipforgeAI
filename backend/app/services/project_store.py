@@ -141,6 +141,29 @@ class ProjectStore:
             if cursor.rowcount != 1:
                 raise KeyError("Project not found.")
 
+    def save_candidates(self, project_id: str, candidates: list[dict]) -> None:
+        with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM candidates WHERE project_id=?", (project_id,))
+            for candidate in candidates:
+                db.execute("INSERT INTO candidates(id,project_id,start_seconds,end_seconds,score,data_json) VALUES(?,?,?,?,?,?)", (candidate["id"], project_id, candidate["start"], candidate["end"], candidate["score"], json.dumps(candidate, ensure_ascii=False)))
+
+    def list_candidates(self, project_id: str) -> list[dict]:
+        with self._lock, self._connection() as db:
+            return [json.loads(row[0]) for row in db.execute("SELECT data_json FROM candidates WHERE project_id=? ORDER BY score DESC,start_seconds", (project_id,))]
+
+    def select_candidates(self, project_id: str, candidate_ids: list[str]) -> None:
+        if len(candidate_ids) > 10 or len(set(candidate_ids)) != len(candidate_ids):
+            raise ValueError("Select between zero and ten unique candidates.")
+        with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            count = db.execute("SELECT COUNT(*) FROM candidates WHERE project_id=? AND id IN (%s)" % (",".join("?" for _ in candidate_ids) or "NULL"), [project_id, *candidate_ids]).fetchone()[0]
+            if count != len(candidate_ids):
+                raise ValueError("One or more candidates do not belong to this project.")
+            db.execute("UPDATE candidates SET selected=0 WHERE project_id=?", (project_id,))
+            for candidate_id in candidate_ids:
+                db.execute("UPDATE candidates SET selected=1 WHERE id=? AND project_id=?", (candidate_id, project_id))
+
     def update_options(self, project_id: str, options: dict) -> None:
         with self._lock, self._connection() as db:
             db.execute("BEGIN IMMEDIATE")

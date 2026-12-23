@@ -220,7 +220,7 @@ async def lifespan(_: FastAPI):
     def project_downloader(url: str, directory: Path) -> dict:
         return acquire_youtube_video(url, directory, maximum_bytes=MAX_MEDIA_UPLOAD_BYTES,
                                      get_video_duration=get_video_duration, has_video_stream=has_video_stream)
-    project_worker = ProjectDownloadWorker(project_store, get_media_workspace(), project_downloader)
+    project_worker = ProjectDownloadWorker(project_store, get_media_workspace(), project_downloader, transcriber=transcribe_audio)
     app.state.project_worker = project_worker
     if os.getenv("CLIPFORGE_PROJECT_WORKER_ENABLED", "1").strip() != "0":
         project_worker.start()

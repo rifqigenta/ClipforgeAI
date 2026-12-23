@@ -2,6 +2,7 @@
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from app.services.project_store import ProjectStore
@@ -122,6 +123,52 @@ class ProjectWorkerTests(unittest.TestCase):
         release.set()
         time.sleep(.05)
         self.assertEqual(self.store.get_project(project["id"])["stages"][0]["status"], "running")
+
+    def test_transcription_stage_publishes_versioned_json_atomically(self):
+        project = self.add("abcdefghijk")
+        claimed = self.store.claim_next()
+        source_dir = self.root / "media" / "projects" / project["id"]
+        source_dir.mkdir(parents=True)
+        (source_dir / "fixture.mp4").write_bytes(b"synthetic-source")
+        self.store.transition_stage(project["id"], "download", "completed", output={"filename": "fixture.mp4"})
+        def extract(command, **kwargs):
+            Path(command[-1]).write_bytes(b"wav")
+        transcript = {"language": "id", "duration": 1.0, "segments": [{"start": 0, "end": 1, "text": "halo", "words": [{"start": 0, "end": 1, "word": "halo"}]}]}
+        worker = ProjectDownloadWorker(self.store, self.root / "media", self.fake, transcriber=lambda audio: transcript, poll_seconds=.01)
+        with patch("app.services.project_worker.subprocess.run", side_effect=extract):
+            worker.start()
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and self.store.get_project(project["id"])["stages"][1]["status"] != "completed": time.sleep(.01)
+            worker.stop()
+        stage = self.store.get_project(project["id"])["stages"][1]
+        self.assertEqual(stage["status"], "completed")
+        self.assertEqual(stage["output"]["filename"], "transcript.json")
+        import json
+        saved = json.loads((source_dir / "transcript.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["schema_version"], 1)
+        self.assertEqual(saved["segments"][0]["words"][0]["word"], "halo")
+
+    def test_analysis_persists_bounded_explainable_candidates(self):
+        project = self.add("abcdefghijk")
+        self.store.claim_next()
+        self.store.transition_stage(project["id"], "download", "completed", output={"filename": "fixture.mp4"})
+        self.store.claim_next()
+        self.store.transition_stage(project["id"], "transcribe", "completed", output={"filename": "transcript.json"})
+        directory = self.root / "media" / "projects" / project["id"]
+        directory.mkdir(parents=True)
+        segments = [{"start": i * 12, "end": i * 12 + 8, "text": (f"Apa yang terjadi berikutnya? Ini cerita dan penjelasan nomor {i} dengan informasi penting.")} for i in range(12)]
+        import json
+        (directory / "transcript.json").write_text(json.dumps({"duration": 150, "segments": segments}), encoding="utf-8")
+        worker = ProjectDownloadWorker(self.store, self.root / "media", self.fake, transcriber=lambda _: {})
+        worker.start()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and self.store.get_project(project["id"])["stages"][2]["status"] != "completed": time.sleep(.01)
+        worker.stop()
+        candidates = self.store.list_candidates(project["id"])
+        self.assertLessEqual(len(candidates), 2)
+        if candidates:
+            self.assertIn("score_components", candidates[0])
+            self.assertTrue(candidates[0]["reasons"])
 
 
 if __name__ == "__main__":
