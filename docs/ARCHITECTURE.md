@@ -9,6 +9,7 @@ This document describes the checked-in implementation only. Planned components a
 - `backend/app/services/media_paths.py` resolves requested input paths inside the configured local media workspace.
 - `backend/app/services/youtube_acquisition.py` invokes the configured `ytdl` executable through an argument array with no shell, no account cookies, login, or restriction-bypass options. It downloads one accessible video, enforces byte/time bounds, validates the file with FFprobe, and only then publishes it to managed source media. YouTube may deny acquisition or change compatibility; metadata is never treated as a completed download. The binary's provenance remains unresolved; see the rebuild ledger.
 - `backend/app/services/job_manager.py` runs bounded in-process clip jobs on standard-library worker threads and protects job state with a lock.
+- `backend/app/services/project_store.py` stores project options and ordered stage metadata in SQLite schema v2. The project store currently backs only metadata endpoints; queued stages are not executed until the worker integration batch. `backend/app/projects_api.py` exposes create/list/detail/retry metadata operations and returns workspace-independent artifact references.
 - `backend/app/services/editing_render_service.py` supervises the fixed Remotion CLI, confines generated files to per-job renderer workspaces, and publishes through the managed clip store.
 - `backend/app/services/clip_storage.py` lists, streams, deletes, and retains only clips with persistent, validated ownership sidecars while coordinating active writers and readers.
 - `backend/app/services/resource_limiter.py` serializes CPU/RAM-intensive clip and transcription work within the process.
@@ -22,6 +23,10 @@ This document describes the checked-in implementation only. Planned components a
 - `frontend/` contains the Vite/React TypeScript dashboard, its API client, styles, and component/API contract tests. Vite proxies the local `/api` prefix to FastAPI.
 
 The deterministic editing director and its analysis API are implemented. The isolated Remotion runtime is invoked by a controlled FastAPI editing-job service; the React dashboard is not used as a rendering runtime, and existing quick-clip and subtitle routes do not invoke Remotion. A small SQLite catalog stores local media-asset metadata and rights decisions only. There is no project store, durable job queue, or saved render-plan history.
+
+## Persistent project metadata API (Batch 3B)
+
+FastAPI lifespan initializes one `ProjectStore` at `CLIPFORGE_PROJECT_DB`, defaulting to `backend/storage/projects.sqlite3` when launched from the backend directory. SQLite foreign keys and a 10-second busy timeout are enabled per connection. Existing databases are migrated additively. `POST /projects` validates/canonicalizes supported YouTube URLs, deduplicates by video ID, and creates a queued download stage without downloading. Repeated requests update `clip_count` until analysis is running/completed; after that they return 409 `clip_count_locked`. `GET /projects` supports bounded limit/offset; `GET /projects/{id}` returns safe project/stage metadata; retry requeues the earliest failed/cancelled stage or returns current queued/running state. A completed pipeline returns 409. At this batch, retry and queued download are metadata-only: no worker executes stages yet, so application-level resume is not available.
 
 There is no project database, durable or external job queue, authentication layer, or inter-service network call in the tracked backend. User-selected video uploads are streamed into the configured local media workspace; no cloud service or persistent upload database is used. Clip jobs use a bounded in-process queue.
 

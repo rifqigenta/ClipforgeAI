@@ -131,6 +131,26 @@ class ProjectStore:
             ids = [row[0] for row in db.execute("SELECT id FROM projects ORDER BY updated_at DESC")]
         return [project for project_id in ids if (project := self.get_project(project_id)) is not None]
 
+    def update_options(self, project_id: str, options: dict) -> None:
+        with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            locked = db.execute("SELECT 1 FROM stages WHERE project_id=? AND name='analyze' AND status IN ('running','completed','waiting_for_approval')", (project_id,)).fetchone()
+            if locked:
+                raise ValueError("Project options are locked after analysis starts.")
+            cursor = db.execute("UPDATE projects SET options_json=?,updated_at=? WHERE id=?", (json.dumps(options, ensure_ascii=False), _now(), project_id))
+            if cursor.rowcount != 1:
+                raise KeyError("Project not found.")
+
+    def update_options(self, project_id: str, options: dict) -> None:
+        with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            locked = db.execute("SELECT 1 FROM stages WHERE project_id=? AND name='analyze' AND status IN ('running','completed','waiting_for_approval')", (project_id,)).fetchone()
+            if locked:
+                raise ValueError("Project options are locked after analysis starts.")
+            cursor = db.execute("UPDATE projects SET options_json=?,updated_at=? WHERE id=?", (json.dumps(options, ensure_ascii=False), _now(), project_id))
+            if cursor.rowcount != 1:
+                raise KeyError("Project not found.")
+
     def recover_interrupted(self) -> int:
         """Return all interrupted stages to queued; completed/failed work is preserved."""
         with self._lock, self._connection() as db:

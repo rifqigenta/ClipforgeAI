@@ -71,6 +71,8 @@ from app.services.media_paths import (
     get_media_workspace,
     resolve_media_path,
 )
+from app.services.project_store import ProjectStore
+from app.projects_api import router as projects_router
 from app.services.render_service import (
     VERTICAL_HEIGHT,
     VERTICAL_WIDTH,
@@ -208,6 +210,12 @@ async def lifespan(_: FastAPI):
     job_manager = InProcessJobManager()
     job_manager.start()
     app.state.clip_job_manager = job_manager
+    database_path = Path(os.getenv("CLIPFORGE_PROJECT_DB", "storage/projects.sqlite3"))
+    if not database_path.is_absolute():
+        database_path = Path(__file__).resolve().parents[1] / database_path
+    project_store = ProjectStore(database_path)
+    project_store.migrate()
+    app.state.project_store = project_store
     try:
         try:
             versions = check_media_tools()
@@ -232,6 +240,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Clipper AI", version="0.1.0", lifespan=lifespan)
+app.include_router(projects_router)
 
 
 @app.exception_handler(RequestValidationError)
