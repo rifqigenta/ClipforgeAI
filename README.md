@@ -43,11 +43,10 @@ Media input paths must resolve inside the configured local media workspace. The 
 
 - Windows and Python 3.12 (the inspected local virtual environment uses Python 3.12).
 - FFmpeg and FFprobe available on `PATH`.
-- A supported JavaScript runtime for yt-dlp's YouTube challenge handling: Deno 2.3+ is preferred; Node 22+ is used when Deno is unavailable.
 - Media files stored inside the configured media workspace.
 - Internet access the first time a Faster Whisper model must be downloaded, unless the model is already cached. Inference then runs locally.
 
-The checked-in `backend/requirements.txt` declares the Python packages used by the backend, including `faster-whisper==1.2.1` and `yt-dlp[default]` with its matching EJS component. FFmpeg, FFprobe, and the JavaScript runtime are external executables and are not installed by the Python requirements file. The backend checks FFmpeg/FFprobe at startup; YouTube extraction uses Deno when available and otherwise Node. If no supported runtime is available, YouTube challenge handling may fail with a specific fallback error.
+The checked-in `backend/requirements.txt` declares direct runtime dependencies, including `faster-whisper==1.2.1`. `backend/requirements-dev.txt` adds pytest and HTTPX for the backend suite. FFmpeg and FFprobe are external executables. YouTube acquisition invokes the configured Go `ytdl` executable; its source/provenance is not yet documented.
 
 Verify the tools from Windows PowerShell with:
 
@@ -208,7 +207,7 @@ From the repository root, create and activate a virtual environment, then instal
 ```powershell
 py -3.12 -m venv backend\.venv
 backend\.venv\Scripts\Activate.ps1
-python -m pip install -r backend\requirements.txt
+backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt -r backend\requirements-dev.txt
 ```
 
 The requirements file installs the backend's declared Python dependencies, including Faster Whisper. Install FFmpeg separately using a trusted Windows distribution and confirm both `ffmpeg` and `ffprobe` resolve on `PATH`. The repository does not bundle these executables.
@@ -251,7 +250,7 @@ The workflow is: select a supported video (MP4, MOV, MKV, WebM, AVI, or M4V), wa
 
 ### YouTube link intake and channel uploads
 
-The source panel accepts secure `youtube.com/watch?v=…`, `youtu.be/…`, and `youtube.com/shorts/…` links. You can confirm that you own the video or have permission and ask `POST /youtube/acquire` to download one accessible video using the pinned unauthenticated `yt-dlp` provider. ClipForge does not use account cookies, login, DRM circumvention, or access-restriction bypasses. Success means an actual video file was downloaded, size bounded, probed by FFprobe, and registered in Managed Source Media; that source is then selectable for transcription and Editing Studio. YouTube does not make every video available to this mechanism. Private, age/region restricted, sign-in required, unsupported, or temporarily unavailable videos return a reason and suggest local upload or an authorized direct file URL. The separate `POST /youtube/source` endpoint remains for optional official API metadata lookup when `YOUTUBE_API_KEY` is configured; metadata is not acquisition success. Caption track metadata/download permissions remain separate and are not used as a source fallback.
+The source panel accepts secure `youtube.com/watch?v=…`, `youtu.be/…`, and `youtube.com/shorts/…` links. You can confirm that you own the video or have permission and ask `POST /youtube/acquire` to download one accessible video using the configured `ytdl` executable. ClipForge does not use account cookies, login, DRM circumvention, or access-restriction bypasses. Success means an actual video file was downloaded, size bounded, probed by FFprobe, and registered in Managed Source Media; that source is then selectable for transcription and Editing Studio. YouTube does not make every video available to this mechanism. Private, age/region restricted, sign-in required, unsupported, or temporarily unavailable videos return a reason and suggest local upload or an authorized direct file URL. The separate `POST /youtube/source` endpoint remains for optional official API metadata lookup when `YOUTUBE_API_KEY` is configured; metadata is not acquisition success. Caption track metadata/download permissions remain separate and are not used as a source fallback.
 
 To enable metadata lookup, create a Google Cloud project, enable **YouTube Data API v3**, create an API key restricted to that API, and set `YOUTUBE_API_KEY`. The key stays on the backend. Missing keys and inaccessible videos produce honest metadata-unavailable states.
 

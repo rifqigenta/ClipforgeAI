@@ -1,6 +1,7 @@
 import subprocess
 import tempfile
 import unittest
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -64,13 +65,28 @@ class YouTubeAcquisitionTests(unittest.TestCase):
             self.assertEqual(list(Path(directory).glob("*.mp4")), [])
 
     def test_maps_timeout_and_missing_executable(self):
-        with tempfile.TemporaryDirectory() as directory, patch("app.services.youtube_acquisition._downloader_command", return_value="ytdl"), patch("app.services.youtube_acquisition.subprocess.run", side_effect=subprocess.TimeoutExpired("ytdl", 600)):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"CLIPFORGE_YTDL_EXECUTABLE": "test-ytdl"}), patch("app.services.youtube_acquisition._downloader_command", return_value="test-ytdl"), patch("app.services.youtube_acquisition.subprocess.run", side_effect=subprocess.TimeoutExpired("test-ytdl", 600)):
             with self.assertRaisesRegex(MediaDownloadError, "10 minute"):
                 self.acquire(directory)
-        with tempfile.TemporaryDirectory() as directory, patch("app.services.youtube_acquisition.shutil.which", return_value=None):
+        # Exercise the real resolver while isolating both the environment and PATH.
+        # The previous test accidentally used the host's resolved `ytdl`, so it
+        # tested a subprocess failure instead of the missing-executable branch.
+        with patch.dict(os.environ, {"CLIPFORGE_YTDL_EXECUTABLE": "clipforge-test-missing-ytdl"}), patch("app.services.youtube_acquisition.shutil.which", return_value=None) as which, patch("app.services.youtube_acquisition.Path.is_file", return_value=False) as is_file, patch("app.services.youtube_acquisition.subprocess.run") as invoke:
             with self.assertRaisesRegex(MediaDownloadError, "Go downloader executable was not found") as caught:
-                self.acquire(directory)
+                self.acquire(tempfile.gettempdir())
             self.assertEqual(caught.exception.status_code, 503)
+            which.assert_called_once_with("clipforge-test-missing-ytdl")
+            is_file.assert_not_called()
+            invoke.assert_not_called()
+
+    def test_absolute_executable_missing_is_checked_without_path_lookup(self):
+        from app.services.youtube_acquisition import _downloader_command
+
+        executable = "C:/clipforge-test/missing-ytdl.exe"
+        with patch.dict(os.environ, {"CLIPFORGE_YTDL_EXECUTABLE": executable}), patch("app.services.youtube_acquisition.shutil.which") as which, patch("app.services.youtube_acquisition.Path.is_file", return_value=False):
+            with self.assertRaisesRegex(MediaDownloadError, "Go downloader executable was not found"):
+                _downloader_command()
+            which.assert_not_called()
 
 
 if __name__ == "__main__":
