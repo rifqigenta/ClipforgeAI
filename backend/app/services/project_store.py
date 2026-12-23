@@ -17,7 +17,7 @@ from typing import Iterator
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 STAGE_STATES = {"queued", "running", "completed", "failed", "cancelled", "waiting_for_approval"}
 PIPELINE_STAGES = ("download", "transcribe", "analyze", "render", "approval", "upload")
 
@@ -40,6 +40,7 @@ class ProjectStore:
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA busy_timeout=10000")
             yield connection
             connection.commit()
         except Exception:
@@ -67,7 +68,8 @@ class ProjectStore:
                     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     name TEXT NOT NULL, status TEXT NOT NULL, input_json TEXT NOT NULL,
                     output_json TEXT, error TEXT, started_at TEXT, finished_at TEXT,
-                    updated_at TEXT NOT NULL, PRIMARY KEY(project_id, name)
+                    updated_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(project_id, name)
                 );
                 CREATE TABLE IF NOT EXISTS candidates (
                     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -86,6 +88,9 @@ class ProjectStore:
                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                 );
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(stages)")}
+            if "attempts" not in columns:
+                db.execute("ALTER TABLE stages ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
             db.execute("DELETE FROM schema_version")
             db.execute("INSERT INTO schema_version(version) VALUES (?)", (SCHEMA_VERSION,))
 
@@ -120,6 +125,73 @@ class ProjectStore:
         with self._lock, self._connection() as db:
             ids = [row[0] for row in db.execute("SELECT id FROM projects WHERE source_key=? ORDER BY created_at DESC", (source_key,))]
         return [project for project_id in ids if (project := self.get_project(project_id)) is not None]
+
+    def list_projects(self) -> list[dict]:
+        with self._lock, self._connection() as db:
+            ids = [row[0] for row in db.execute("SELECT id FROM projects ORDER BY updated_at DESC")]
+        return [project for project_id in ids if (project := self.get_project(project_id)) is not None]
+
+    def recover_interrupted(self) -> int:
+        """Return all interrupted stages to queued; completed/failed work is preserved."""
+        with self._lock, self._connection() as db:
+            now = _now()
+            cursor = db.execute("UPDATE stages SET status='queued', error='Previous run stopped before this stage completed.', finished_at=?, updated_at=? WHERE status='running'", (now, now))
+            return cursor.rowcount
+
+    def create_or_get(self, source_url: str, source_key: str, options: dict) -> tuple[dict, bool]:
+        """Atomically deduplicate source identity while work is active or completed."""
+        with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT id FROM projects WHERE source_key=? ORDER BY created_at DESC LIMIT 1", (source_key,)).fetchone()
+            if row:
+                existing = row[0]
+            else:
+                now, existing = _now(), str(uuid4())
+                db.execute("INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?, ?)", (existing, source_url, source_key, None, json.dumps(options), now, now))
+                for stage in PIPELINE_STAGES:
+                    db.execute("INSERT INTO stages(project_id,name,status,input_json,updated_at) VALUES (?,?,?,?,?)", (existing, stage, "queued", "{}", now))
+        result = self.get_project(existing)
+        assert result is not None
+        return result, row is None
+
+    def claim_next(self) -> dict | None:
+        """Atomically claim the oldest queued stage whose earlier stages completed."""
+        with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT s.project_id,s.name FROM stages s JOIN projects p ON p.id=s.project_id
+                WHERE s.status='queued' AND NOT EXISTS (
+                  SELECT 1 FROM stages prior WHERE prior.project_id=s.project_id
+                    AND prior.rowid < s.rowid AND prior.status!='completed')
+                ORDER BY s.updated_at,s.rowid LIMIT 1""").fetchone()
+            if row is None:
+                return None
+            now = _now()
+            cursor = db.execute("UPDATE stages SET status='running',attempts=attempts+1,error=NULL,started_at=?,finished_at=NULL,updated_at=? WHERE project_id=? AND name=? AND status='queued'", (now, now, row[0], row[1]))
+            if cursor.rowcount != 1:
+                return None
+            db.execute("UPDATE projects SET updated_at=? WHERE id=?", (now, row[0]))
+            result = db.execute("SELECT * FROM stages WHERE project_id=? AND name=?", (row[0], row[1])).fetchone()
+            return dict(result)
+
+    def transition_stage(self, project_id: str, name: str, new_status: str, *, output: dict | None = None, error: str | None = None) -> bool:
+        """Apply only legal stage state transitions; return False for stale claims."""
+        if new_status not in STAGE_STATES:
+            raise ValueError("Pipeline stage status is invalid.")
+        allowed = {"running": {"completed", "failed", "cancelled"}, "failed": {"queued"}, "cancelled": {"queued"}}
+        with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status FROM stages WHERE project_id=? AND name=?", (project_id, name)).fetchone()
+            if row is None:
+                raise KeyError("Project or pipeline stage was not found.")
+            if new_status not in allowed.get(row[0], set()):
+                raise ValueError(f"Invalid pipeline stage transition: {row[0]} -> {new_status}.")
+            now = _now()
+            cursor = db.execute("UPDATE stages SET status=?,output_json=COALESCE(?,output_json),error=?,finished_at=?,updated_at=? WHERE project_id=? AND name=? AND status=?", (new_status, json.dumps(output, ensure_ascii=False) if output is not None else None, error, now if new_status in {"completed", "failed", "cancelled"} else None, now, project_id, name, row[0]))
+            db.execute("UPDATE projects SET updated_at=? WHERE id=?", (now, project_id))
+            return cursor.rowcount == 1
+
+    def retry_stage(self, project_id: str, name: str) -> None:
+        self.transition_stage(project_id, name, "queued")
 
     def update_stage(self, project_id: str, name: str, status: str, *, inputs: dict | None = None,
                      output: dict | None = None, error: str | None = None) -> None:
