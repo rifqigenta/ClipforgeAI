@@ -1,0 +1,42 @@
+# Overhaul progress ledger
+
+## Gate 1 — documentation and Git checkpoint (2026-12-23)
+
+- Command: `git -c safe.directory='Z:/Freelance/Auto Clip/part-2/clipforge-ai' diff --check` — **passed**, no output after trimming the extra final blank lines in `docs/ARCHITECTURE.md` and `docs/ROADMAP.md`.
+- Command: `git -c safe.directory='Z:/Freelance/Auto Clip/part-2/clipforge-ai' status --short` — `M AGENTS.md`, `M docs/ARCHITECTURE.md`, `M docs/ROADMAP.md`, `?? backend/app/services/project_store.py`, `?? backend/tests/test_project_store.py`, `?? docs/REBUILD_PLAN.md` (before this ledger file was added).
+- Command: `git -c safe.directory='Z:/Freelance/Auto Clip/part-2/clipforge-ai' diff --stat` — tracked diff: 3 files, 26 insertions, 30 deletions (untracked files are not included by `git diff --stat`).
+- Exact branch error: `fatal: cannot lock ref 'refs/heads/clipforge-v2': Unable to create 'Z:/Freelance/Auto Clip/part-2/clipforge-ai/.git/refs/heads/clipforge-v2.lock': Permission denied`.
+- Repository path: `Z:\Freelance\Auto Clip\part-2\clipforge-ai`. Tool filesystem policy explicitly grants `.git` read access only, while the workspace tree is writable. This is a sandbox/session mount restriction, not evidence that the Z: drive or repository ACL should be broadly changed. No permission changes were attempted. The checkout began clean on `main`; existing worktree edits are the changes listed above and remain intact.
+- **Gate blocked:** no branch or checkpoint commit can be created in this session. Stop before substantial implementation. In a normal terminal with write access, run:
+
+  ```powershell
+  Set-Location 'Z:\Freelance\Auto Clip\part-2\clipforge-ai'
+  git status --short --branch
+  git switch -c clipforge-v2
+  git add AGENTS.md docs/ARCHITECTURE.md docs/ROADMAP.md docs/REBUILD_PLAN.md docs/OVERHAUL_PROGRESS.md backend/app/services/project_store.py backend/tests/test_project_store.py
+  git diff --cached --check
+  git commit -m "Add initial persistent project store foundation"
+  git status --short --branch
+  ```
+
+  This stages only the known overhaul files, preserving all other work. Review the staged diff before committing if any additional paths appear in `git status`.
+
+## Backend environment baseline
+
+- Python used: isolated `backend\.venv\Scripts\python.exe`, Python **3.12.10**. `pip 26.3.1` is present.
+- The existing venv did not have pytest. Global Python 3.10 also did not have FastAPI/pytest. Previous stdlib discovery found missing imports reported as `fastapi` across 15 test-module import errors; pytest itself was unavailable, so the normal pytest suite never ran. A full dependency audit/installation and test rerun are deferred until the Git checkpoint gate is unblocked.
+- No changes to `backend/requirements.txt` have been made yet. Its content is UTF-8-compatible ASCII but currently mixes runtime pins with no explicit dev/test requirements file. Runtime imports include FastAPI, Faster Whisper, yt-dlp, and dotenv; tests import FastAPI's TestClient (Starlette/httpx dependency chain). Establish a verified direct dependency manifest and test runner before changing it.
+- Downloader assertion: `backend/tests/test_youtube_acquisition.py::test_maps_timeout_and_missing_executable` expects text `Go downloader executable was not found`. The implementation's `_downloader_command()` contains that exact diagnostic when resolution fails. The prior failure instead surfaced the generic acquisition message, likely because a `ytdl` executable resolved and the mocked subprocess returned a nonzero exit. This is not yet proven to be an obsolete assertion: inspect `shutil.which`, `backend/bin`, and test patch behavior in the venv. Do not change code/test until that is resolved. Existing success-path mock verifies the adapter calls the configured executable with canonical URL, `-j 1`, a 600-second timeout, validates the file, and atomically publishes it.
+- Previous backend run: `python -m unittest discover -s tests -v` used global Python 3.10, ran 76 cases, and reported 15 import errors plus one failure; it is not a valid baseline. ProjectStore's focused stdlib suite passed **3/3** under global Python 3.10. Frontend baseline passed 48/48 tests and production build.
+
+## ProjectStore vertical slice
+
+- Current implementation is only an isolated service-level SQLite schema/store in `backend/app/services/project_store.py`, with 3 focused unit tests. It is **not connected to routes or workers**, does not deduplicate valid artifacts, and does not resume in-progress work after restart. Architecture docs explicitly describe this limitation.
+- Do not mark persistence/resume acceptance complete until a route creates a project, worker transitions durable stages, cache validity is checked, and an integration test closes/reopens the app database and verifies recovery behavior.
+- SQLite safety to verify in the vertical slice: foreign keys enabled on every connection, bounded `busy_timeout`, short transactions, WAL decision documented/tested, one sequential worker, and concurrent read/write smoke test.
+
+## Benchmark fixtures and next work
+
+- Synthetic technical fixtures can be generated locally with FFmpeg: short tone/silence audio plus generated speech-like test tones for extraction, and synthetic color/card video with test caption timing for renderer dimensions, synchronization, audio presence, output size, and speed. These do not measure Indonesian ASR quality or human-perceived editing quality.
+- Real quality benchmark requires one podcast video/audio sample that the user owns or has explicit permission to process, plus a reference transcript if word-error rate is desired. Do not download a copyrighted podcast for benchmark without the user's explicit authorized link.
+- Next step after Git checkpoint access: split direct runtime/dev dependencies, install into Python 3.12 venv, run all backend tests and resolve every failure including downloader behavior; only then implement the persistent route/worker vertical slice.

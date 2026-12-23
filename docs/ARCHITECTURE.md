@@ -189,3 +189,8 @@ Production-readiness tests cover conservative Whisper thread defaults and overri
 The API uses local filesystem inputs and output paths. Clip storage is relative to the working directory; the README run command starts Uvicorn from `backend`, so output lands in `backend/storage/clips`. Retention is opt-in and managed through the output store. FFmpeg, FFprobe, and model files are external runtime requirements; the repository bundles none of them.
 
 The local asset-library directories and `catalog.sqlite3` are implemented for Batch 5. Project records, saved render-plan history, and asset lifecycle/search workflows remain planned. Existing `backend/storage/media` inputs and `backend/storage/clips` managed outputs remain in their current locations and keep their existing validation and ownership behavior.
+# Verified persistent project foundation (rebuild batch 1)
+
+`backend/app/services/project_store.py` adds a standard-library SQLite store for project metadata, six pipeline stage rows, candidate records, render references, and upload records. Schema version 1 is created transactionally and rerunning the migration is idempotent. Stage status/output can be read after reopening the database. Media bytes remain in the existing media workspace and clip store.
+
+This store is currently a service-level foundation only. Existing API routes and in-process job manager do not yet use it, so it does not yet provide application-wide persistence, restart recovery, cancellation persistence, or deduplicated downloads. See [the active rebuild plan](REBUILD_PLAN.md).

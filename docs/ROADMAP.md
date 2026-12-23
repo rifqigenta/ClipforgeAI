@@ -151,3 +151,6 @@ Each milestone must retain the existing quick-clip and subtitle paths, use local
 - Do not introduce Redis, Kafka, Celery, paid APIs, or unnecessary infrastructure.
 - Prefer sequential local workloads and predictable CPU/RAM use over throughput-oriented complexity.
 - Keep existing behavior intact unless a reviewed change deliberately changes it.
+# Podcast clipper rebuild status
+
+The rebuild is underway. Only the isolated SQLite schema/store and its service-level migration/persistence checks are implemented so far; application routes, worker resume/cache, new transcription/candidate behavior, FFmpeg templates, and the end-to-end UI flow remain planned. Follow [docs/REBUILD_PLAN.md](REBUILD_PLAN.md) for batch order and evidence. Existing Remotion, process-local jobs, and existing downloader behavior remain in place until replacements have regression evidence.
