@@ -39,6 +39,8 @@ def create_project(body: ProjectCreate, request: Request, response: Response):
             raise HTTPException(409, {"code": "clip_count_locked", "message": "Clip count is locked after analysis starts.", "project": _public(project)})
         store.update_options(project["id"], {"clip_count": body.clip_count})
         project = store.get_project(project["id"])
+    if created:
+        request.app.state.project_worker.notify()
     return {"created": created, "project": _public(project)}
 
 
@@ -66,6 +68,7 @@ def retry_project(project_id: str, request: Request):
     for stage in project["stages"]:
         if stage["status"] in {"failed", "cancelled"}:
             store.retry_stage(project_id, stage["name"])
+            request.app.state.project_worker.notify()
             return _public(store.get_project(project_id))
         if stage["status"] in {"queued", "running"}:
             return _public(project)

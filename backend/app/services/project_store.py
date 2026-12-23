@@ -174,15 +174,19 @@ class ProjectStore:
         assert result is not None
         return result, row is None
 
-    def claim_next(self) -> dict | None:
-        """Atomically claim the oldest queued stage whose earlier stages completed."""
+    def claim_next(self, supported_stages: tuple[str, ...] = PIPELINE_STAGES) -> dict | None:
+        """Atomically claim oldest eligible queued work supported by this worker."""
+        if not supported_stages or any(name not in PIPELINE_STAGES for name in supported_stages):
+            raise ValueError("Supported pipeline stages are invalid.")
         with self._lock, self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""SELECT s.project_id,s.name FROM stages s JOIN projects p ON p.id=s.project_id
+            placeholders = ",".join("?" for _ in supported_stages)
+            row = db.execute(f"""SELECT s.project_id,s.name FROM stages s JOIN projects p ON p.id=s.project_id
                 WHERE s.status='queued' AND NOT EXISTS (
                   SELECT 1 FROM stages prior WHERE prior.project_id=s.project_id
                     AND prior.rowid < s.rowid AND prior.status!='completed')
-                ORDER BY s.updated_at,s.rowid LIMIT 1""").fetchone()
+                  AND s.name IN ({placeholders})
+                ORDER BY s.updated_at,s.rowid LIMIT 1""", supported_stages).fetchone()
             if row is None:
                 return None
             now = _now()

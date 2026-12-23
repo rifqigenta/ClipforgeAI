@@ -14,7 +14,7 @@ class ProjectsApiTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.db = Path(self.temp.name) / "projects.sqlite3"
-        self.env = patch.dict(os.environ, {"CLIPFORGE_PROJECT_DB": str(self.db)})
+        self.env = patch.dict(os.environ, {"CLIPFORGE_PROJECT_DB": str(self.db), "CLIPFORGE_PROJECT_WORKER_ENABLED": "0"})
         self.env.start()
         self.client = TestClient(main.app)
         self.client.__enter__()

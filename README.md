@@ -8,6 +8,8 @@ The existing clipping and subtitle workflows are implemented. The AI Editing Eng
 
 ## Current backend features
 
+- `POST /projects`, `GET /projects`, `GET /projects/{id}`, and `POST /projects/{id}/retry` persist project metadata in SQLite. The single project worker serially executes the download stage only; transcription, analysis, rendering, approval, and upload stages remain queued for later batches.
+
 - `GET /health` returns a health status.
 - `POST /media` streams a selected video into the configured media workspace, validates its duration and video stream with FFprobe, and returns only its workspace-relative filename and byte size.
 - `GET /video/info?path=<local-path>` reads container format metadata with `ffprobe`.
@@ -61,6 +63,8 @@ The media workspace defaults to `backend\storage\media`. To use a different dire
 ```powershell
 $env:CLIPFORGE_MEDIA_DIR = 'D:\ClipForge\media'
 ```
+
+The project database defaults to `backend\storage\projects.sqlite3`. Set `CLIPFORGE_PROJECT_DB` to a different absolute path (or a path relative to the backend directory) to select another local database. SQLite WAL/SHM files, downloaded media, project artifacts, and partial files under `backend\storage` are ignored by Git. On startup, a running download stage left by a prior process is returned to queued and retried by the worker.
 
 API requests may use a path relative to that workspace or an absolute path inside it. Paths that resolve outside the workspace, including traversal paths and external symlinks, are rejected. The API creates the default workspace when resolving an input.
 

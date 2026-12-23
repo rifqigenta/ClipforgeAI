@@ -12,6 +12,13 @@ dist/
 # Storage
 backend/storage/*
 !backend/storage/.gitkeep
+# Explicitly protect SQLite runtime files and interrupted project downloads if
+# storage paths are ever moved or selectively unignored in a local checkout.
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.partial
+.clipforge-youtube-*
 
 # Renderer runtime data and synthetic media
 renderer/workspace/*

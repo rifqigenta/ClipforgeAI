@@ -72,6 +72,7 @@ from app.services.media_paths import (
     resolve_media_path,
 )
 from app.services.project_store import ProjectStore
+from app.services.project_worker import ProjectDownloadWorker
 from app.projects_api import router as projects_router
 from app.services.render_service import (
     VERTICAL_HEIGHT,
@@ -216,6 +217,13 @@ async def lifespan(_: FastAPI):
     project_store = ProjectStore(database_path)
     project_store.migrate()
     app.state.project_store = project_store
+    def project_downloader(url: str, directory: Path) -> dict:
+        return acquire_youtube_video(url, directory, maximum_bytes=MAX_MEDIA_UPLOAD_BYTES,
+                                     get_video_duration=get_video_duration, has_video_stream=has_video_stream)
+    project_worker = ProjectDownloadWorker(project_store, get_media_workspace(), project_downloader)
+    app.state.project_worker = project_worker
+    if os.getenv("CLIPFORGE_PROJECT_WORKER_ENABLED", "1").strip() != "0":
+        project_worker.start()
     try:
         try:
             versions = check_media_tools()
@@ -235,8 +243,10 @@ async def lifespan(_: FastAPI):
 
         yield
     finally:
+        project_worker.stop()
         job_manager.shutdown()
         app.state.clip_job_manager = None
+        app.state.project_worker = None
 
 
 app = FastAPI(title="Clipper AI", version="0.1.0", lifespan=lifespan)
