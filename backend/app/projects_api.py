@@ -2,8 +2,10 @@
 
 from typing import Annotated
 import json
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 
 from app.services.youtube_service import YouTubeValidationError, normalize_youtube_url
@@ -20,6 +22,81 @@ class ProjectCreate(BaseModel):
 class CandidateSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
     candidate_ids: list[StrictStr] = Field(max_length=10)
+
+
+class RenderCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    candidate_id: StrictStr = Field(min_length=1, max_length=128)
+    template: StrictStr = Field(min_length=1, max_length=64)
+
+
+RENDER_TEMPLATES = {"podcast_bold": {"caption_template": "highlight", "width": 720, "height": 1280}}
+
+
+def _render_public(item: dict) -> dict:
+    result = {"id": item["id"], "candidate_id": item["candidate_id"], "template": item["template"], "status": item["status"], "attempts": item["attempts"], "error": item["error"], "created_at": item["created_at"], "updated_at": item["updated_at"], "metadata": item["metadata"]}
+    if item["status"] == "completed":
+        result["stream_url"] = f"/projects/{item['project_id']}/renders/{item['id']}/stream"
+        result["download_url"] = f"/projects/{item['project_id']}/renders/{item['id']}/download"
+    return result
+
+
+@router.post("/projects/{project_id}/renders", status_code=202)
+def create_render(project_id: str, body: RenderCreate, request: Request, response: Response):
+    store = request.app.state.project_store
+    project = store.get_project(project_id)
+    if project is None:
+        raise HTTPException(404, "Project not found.")
+    if body.template not in RENDER_TEMPLATES:
+        raise HTTPException(422, {"code": "unknown_template", "message": "Unknown render template. Supported template: podcast_bold."})
+    if not all(next(s for s in project["stages"] if s["name"] == n)["status"] == "completed" for n in ("download", "transcribe", "analyze")):
+        raise HTTPException(409, "Project candidates are not ready for rendering.")
+    try:
+        item, queued = store.create_render_request(project_id, body.candidate_id, body.template)
+    except KeyError as error:
+        raise HTTPException(404, "Candidate not found in project.") from error
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
+    if queued:
+        request.app.state.project_worker.notify()
+    response.status_code = 202 if queued else (200 if item["status"] == "completed" else 202)
+    return _render_public(item)
+
+
+@router.get("/projects/{project_id}/renders")
+def list_renders(project_id: str, request: Request):
+    store = request.app.state.project_store
+    if store.get_project(project_id) is None:
+        raise HTTPException(404, "Project not found.")
+    return {"items": [_render_public(item) for item in store.list_renders(project_id)]}
+
+
+def _render_file(project_id: str, render_id: str, request: Request, attachment: bool):
+    store = request.app.state.project_store
+    if store.get_project(project_id) is None:
+        raise HTTPException(404, "Project not found.")
+    item = store.get_render(render_id)
+    if item is None or item["project_id"] != project_id:
+        raise HTTPException(404, "Render not found.")
+    if item["status"] != "completed":
+        raise HTTPException(409, "Render is not completed.")
+    reference = item["metadata"].get("video_ref")
+    if not isinstance(reference, str) or Path(reference).name != reference.split("/")[-1] or reference != f"projects/{project_id}/{render_id}.mp4":
+        raise HTTPException(500, "Render artifact reference is invalid.")
+    path = request.app.state.project_worker.storage_root / reference
+    if not path.is_file():
+        raise HTTPException(404, "Render artifact is unavailable.")
+    return FileResponse(path, media_type="video/mp4", filename=f"{render_id}.mp4" if attachment else None, content_disposition_type="attachment" if attachment else "inline")
+
+
+@router.get("/projects/{project_id}/renders/{render_id}/stream")
+def stream_render(project_id: str, render_id: str, request: Request):
+    return _render_file(project_id, render_id, request, False)
+
+
+@router.get("/projects/{project_id}/renders/{render_id}/download")
+def download_render(project_id: str, render_id: str, request: Request):
+    return _render_file(project_id, render_id, request, True)
 
 
 def _public(project: dict) -> dict:

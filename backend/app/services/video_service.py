@@ -267,6 +267,8 @@ def create_clip(
     on_published: Callable[[os.stat_result], None] | None = None,
     subtitle_path: str | None = None,
     max_output_bytes: int | None = None,
+    preset: str = "veryfast",
+    audio_filter: str | None = None,
 ) -> str:
     if max_output_bytes is not None and (
         isinstance(max_output_bytes, bool)
@@ -297,11 +299,10 @@ def create_clip(
         filters.append(f"subtitles=filename='{_escape_filter_path(subtitle_path)}'")
     if filters:
         cmd += ["-vf", ",".join(filters)]
-    cmd += [
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
-        str(temp_output),
-    ]
+    cmd += ["-c:v", "libx264", "-preset", preset, "-crf", "23", "-pix_fmt", "yuv420p"]
+    if audio_filter:
+        cmd += ["-af", audio_filter]
+    cmd += ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(temp_output)]
     try:
         try:
             if max_output_bytes is None:

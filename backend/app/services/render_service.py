@@ -77,4 +77,6 @@ def render_prepared_vertical_clip(
             on_published=on_published,
             subtitle_path=str(subtitle_file),
             max_output_bytes=MAX_RENDER_OUTPUT_BYTES,
+            preset=os.getenv("CLIPFORGE_RENDER_PRESET", "veryfast"),
+            audio_filter="loudnorm=I=-14:TP=-1.5:LRA=11",
         )

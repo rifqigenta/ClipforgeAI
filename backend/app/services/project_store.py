@@ -17,7 +17,7 @@ from typing import Iterator
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 STAGE_STATES = {"queued", "running", "completed", "failed", "cancelled", "waiting_for_approval"}
 PIPELINE_STAGES = ("download", "transcribe", "analyze", "render", "approval", "upload")
 
@@ -87,6 +87,13 @@ class ProjectStore:
                     status TEXT NOT NULL, metadata_json TEXT NOT NULL, remote_id TEXT,
                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS render_requests (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    candidate_id TEXT NOT NULL REFERENCES candidates(id), template TEXT NOT NULL,
+                    status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, error TEXT,
+                    metadata_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS render_requests_project_idx ON render_requests(project_id,created_at);
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(stages)")}
             if "attempts" not in columns:
@@ -179,6 +186,7 @@ class ProjectStore:
         with self._lock, self._connection() as db:
             now = _now()
             cursor = db.execute("UPDATE stages SET status='queued', error='Previous run stopped before this stage completed.', finished_at=?, updated_at=? WHERE status='running'", (now, now))
+            db.execute("UPDATE render_requests SET status='queued',error=NULL,updated_at=? WHERE status='running'", (now,))
             return cursor.rowcount
 
     def create_or_get(self, source_url: str, source_key: str, options: dict) -> tuple[dict, bool]:
@@ -208,6 +216,7 @@ class ProjectStore:
                 WHERE s.status='queued' AND NOT EXISTS (
                   SELECT 1 FROM stages prior WHERE prior.project_id=s.project_id
                     AND prior.rowid < s.rowid AND prior.status!='completed')
+                  AND (s.name!='render' OR EXISTS (SELECT 1 FROM render_requests r WHERE r.project_id=s.project_id AND r.status IN ('queued','running')))
                   AND s.name IN ({placeholders})
                 ORDER BY s.updated_at,s.rowid LIMIT 1""", supported_stages).fetchone()
             if row is None:
@@ -217,8 +226,64 @@ class ProjectStore:
             if cursor.rowcount != 1:
                 return None
             db.execute("UPDATE projects SET updated_at=? WHERE id=?", (now, row[0]))
+            if row[1] == "render":
+                request = db.execute("SELECT id FROM render_requests WHERE project_id=? AND status='queued' ORDER BY created_at LIMIT 1", (row[0],)).fetchone()
+                if request:
+                    db.execute("UPDATE render_requests SET status='running',attempts=attempts+1,error=NULL,updated_at=? WHERE id=?", (now, request[0]))
+                    db.execute("UPDATE stages SET input_json=? WHERE project_id=? AND name='render'", (json.dumps({"render_id": request[0]}), row[0]))
             result = db.execute("SELECT * FROM stages WHERE project_id=? AND name=?", (row[0], row[1])).fetchone()
             return dict(result)
+
+    def create_render_request(self, project_id: str, candidate_id: str, template: str) -> tuple[dict, bool]:
+        with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            candidate = db.execute("SELECT selected FROM candidates WHERE id=? AND project_id=?", (candidate_id, project_id)).fetchone()
+            if not candidate:
+                raise KeyError("Candidate not found in project.")
+            if not candidate[0]:
+                raise ValueError("Candidate must be selected before rendering.")
+            row = db.execute("SELECT * FROM render_requests WHERE project_id=? AND candidate_id=? AND template=? ORDER BY created_at DESC LIMIT 1", (project_id,candidate_id,template)).fetchone()
+            if row and row["status"] == "completed":
+                return self._render_row(row), False
+            if row and row["status"] in {"queued", "running"}:
+                return self._render_row(row), False
+            if row:
+                db.execute("UPDATE render_requests SET status='queued',error=NULL,updated_at=? WHERE id=?", (_now(), row["id"]))
+                db.execute("UPDATE stages SET status='queued',error=NULL,updated_at=? WHERE project_id=? AND name='render'", (_now(),project_id))
+                row = db.execute("SELECT * FROM render_requests WHERE id=?", (row["id"],)).fetchone()
+                return self._render_row(row), True
+            request_id = str(uuid4()); now = _now()
+            db.execute("INSERT INTO render_requests(id,project_id,candidate_id,template,status,metadata_json,created_at,updated_at) VALUES(?,?,?,?, 'queued','{}',?,?)", (request_id,project_id,candidate_id,template,now,now))
+            db.execute("UPDATE stages SET status='queued',error=NULL,updated_at=? WHERE project_id=? AND name='render'", (now,project_id))
+            row = db.execute("SELECT * FROM render_requests WHERE id=?", (request_id,)).fetchone()
+            return self._render_row(row), True
+
+    @staticmethod
+    def _render_row(row):
+        item = dict(row); item["metadata"] = json.loads(item.pop("metadata_json")); return item
+
+    def list_renders(self, project_id: str) -> list[dict]:
+        with self._lock, self._connection() as db:
+            return [self._render_row(r) for r in db.execute("SELECT * FROM render_requests WHERE project_id=? ORDER BY created_at", (project_id,))]
+
+    def get_render(self, render_id: str) -> dict | None:
+        with self._lock, self._connection() as db:
+            row = db.execute("SELECT * FROM render_requests WHERE id=?", (render_id,)).fetchone()
+            return self._render_row(row) if row else None
+
+    def finish_render(self, render_id: str, status: str, metadata: dict | None = None, error: str | None = None) -> None:
+        if status not in {"completed", "failed"}:
+            raise ValueError("Render result status is invalid.")
+        with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT project_id FROM render_requests WHERE id=?", (render_id,)).fetchone()
+            if row is None:
+                raise KeyError("Render request was not found.")
+            now = _now()
+            db.execute("UPDATE render_requests SET status=?,metadata_json=COALESCE(?,metadata_json),error=?,updated_at=? WHERE id=?", (status,json.dumps(metadata) if metadata is not None else None,error,now,render_id))
+            output = json.dumps({"render_id": render_id}) if status == "completed" else None
+            db.execute("UPDATE stages SET status=?,output_json=COALESCE(?,output_json),error=?,finished_at=?,updated_at=? WHERE project_id=? AND name='render' AND status='running'", (status,output,error,now,now,row[0]))
+            db.execute("UPDATE projects SET updated_at=? WHERE id=?", (now,row[0]))
 
     def transition_stage(self, project_id: str, name: str, new_status: str, *, output: dict | None = None, error: str | None = None) -> bool:
         """Apply only legal stage state transitions; return False for stale claims."""

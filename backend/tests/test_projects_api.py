@@ -77,7 +77,15 @@ class ProjectsApiTests(unittest.TestCase):
         store.claim_next()
         store.transition_stage(project["id"], "download", "completed", output={"filename": "fixture.mp4"})
         # Exhaust remaining stages through explicit store transitions.
-        for name in ("transcribe", "analyze", "render", "approval", "upload"):
+        for name in ("transcribe", "analyze"):
+            store.claim_next()
+            store.transition_stage(project["id"], name, "completed")
+        store.save_candidates(project["id"], [{"id": "selected", "start": 0, "end": 1, "score": 50}])
+        store.select_candidates(project["id"], ["selected"])
+        store.create_render_request(project["id"], "selected", "podcast_bold")
+        store.claim_next()
+        store.transition_stage(project["id"], "render", "completed")
+        for name in ("approval", "upload"):
             store.claim_next()
             store.transition_stage(project["id"], name, "completed")
         self.assertEqual(self.client.post(f"/projects/{project['id']}/retry").status_code, 409)
